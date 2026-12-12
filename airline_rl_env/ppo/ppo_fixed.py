@@ -6,7 +6,10 @@ loop here (collecting transitions from a single learner against a
 stationary opponent) is specific to this script and kept readable
 top-to-bottom, CleanRL-style. Run from anywhere, e.g.:
 
-    python ppo_fixed.py --experiment E3 --fixed-fare 250 --total-timesteps 400000
+    python ppo_fixed.py --experiment E3 --fixed-fare 250
+
+Defaults follow the reference paper's PPO specification (temp/Note.md section
+5) as the common baseline across E1-E4 -- see common.py's module docstring.
 """
 import argparse
 import os
@@ -20,40 +23,57 @@ import torch
 import torch.optim as optim
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from airline_env import FixedOpponentEnv  # noqa: E402
 from logger.airline_logging import add_logging_args, create_experiment_logger, save_final_models  # noqa: E402
+from airline_env import FixedOpponentEnv, Market  # noqa: E402
 
-from common import ActorCritic, EVAL_SEED_OFFSET, GAMMA, compute_gae, greedy_action, ppo_update  # noqa: E402
+from common import (ActorCritic, EVAL_SEED_OFFSET, GAMMA, REWARD_SCALE,  # noqa: E402
+                     compute_gae, entropy_schedule, greedy_action, ppo_update)
 
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--experiment", choices=["E1", "E2", "E3", "E4"], default="E3")
     p.add_argument("--fixed-fare", type=int, default=250, help="Airline B's constant fare in dollars")
-    p.add_argument("--total-timesteps", type=int, default=400_000)
-    p.add_argument("--num-envs", type=int, default=16)
+    p.add_argument("--total-timesteps", type=int, default=30_000,
+                    help="1000 episodes x our 30-day horizon, matching the paper's update count")
+    p.add_argument("--num-envs", type=int, default=1,
+                    help="paper uses a single environment -- parallel envs are shown to push "
+                         "PPO toward competition and suppress the dynamics being studied")
     p.add_argument("--num-steps", type=int, default=30, help="rollout length per env per update")
-    p.add_argument("--learning-rate", type=float, default=3e-4)
+    p.add_argument("--learning-rate", type=float, default=2.5e-4)
     p.add_argument("--gae-lambda", type=float, default=0.95)
     p.add_argument("--clip-coef", type=float, default=0.2)
-    p.add_argument("--ent-coef", type=float, default=0.01)
+    p.add_argument("--ent-coef-start", type=float, default=0.03)
+    p.add_argument("--ent-coef-floor", type=float, default=1e-4)
+    p.add_argument("--ent-coef-floor-frac", type=float, default=0.75,
+                    help="fraction of training at which the entropy coefficient reaches its floor")
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--max-grad-norm", type=float, default=0.5)
-    p.add_argument("--update-epochs", type=int, default=4)
-    p.add_argument("--num-minibatches", type=int, default=4)
-    p.add_argument("--anneal-lr", dest="anneal_lr", action="store_true", default=True)
+    p.add_argument("--update-epochs", type=int, default=20)
+    p.add_argument("--num-minibatches", type=int, default=10)
+    p.add_argument("--anneal-lr", dest="anneal_lr", action="store_true", default=False)
     p.add_argument("--no-anneal-lr", dest="anneal_lr", action="store_false")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--eval-seeds", type=int, default=50)
     add_logging_args(p)
     p.add_argument("--log-every", type=int, default=10)
+    p.add_argument("--capacity", type=int, default=100,
+                    help="per-airline inventory for the whole episode (Market.capacity); "
+                         "for a hyperparameter sweep over inventory size")
+    p.add_argument("--horizon", type=int, default=30,
+                    help="episode length in days; overrides AirlineEnv.horizon on the "
+                         "constructed instances (airline_env.py itself is unchanged) -- "
+                         "for a hyperparameter sweep over episode length. --num-steps should "
+                         "normally be set to match so one episode is exactly one update.")
     p.add_argument("--checkpoint", default=None, help="path to save the trained actor-critic")
     return p.parse_args()
 
 
 def evaluate(agent, args, device, n_seeds, *, logger=None):
     """Deterministic (argmax) evaluation on held-out seeds, disjoint from training seeds."""
-    env = FixedOpponentEnv(fixed_fare=args.fixed_fare, experiment=args.experiment)
+    env = FixedOpponentEnv(fixed_fare=args.fixed_fare, experiment=args.experiment,
+                            market=Market(capacity=args.capacity))
+    env.game.horizon = args.horizon
     revenues_a, revenues_b = [], []
     for seed in range(EVAL_SEED_OFFSET, EVAL_SEED_OFFSET + n_seeds):
         obs, info = env.reset(seed=seed)
@@ -78,9 +98,12 @@ def main():
     device = torch.device("cpu")
 
     envs = gym.vector.SyncVectorEnv(
-        [lambda: FixedOpponentEnv(fixed_fare=args.fixed_fare, experiment=args.experiment)
+        [lambda: FixedOpponentEnv(fixed_fare=args.fixed_fare, experiment=args.experiment,
+                                   market=Market(capacity=args.capacity))
          for _ in range(args.num_envs)]
     )
+    for sub_env in envs.envs:
+        sub_env.game.horizon = args.horizon
 
     agent = ActorCritic().to(device)
     optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
@@ -139,7 +162,7 @@ def main():
 
             next_obs_np, reward, terminated, truncated, info = envs.step(action.numpy())
             done = np.logical_or(terminated, truncated)
-            rewards_buf[step] = reward
+            rewards_buf[step] = reward / REWARD_SCALE  # training signal only; logging below stays in real dollars
             dones_buf[step] = done
 
             ep_return += reward
@@ -162,11 +185,15 @@ def main():
         b_obs = obs_buf.reshape(-1, 5)[valid_mask]
         b_actions = actions_buf.reshape(-1)[valid_mask]
         b_logprobs = logprobs_buf.reshape(-1)[valid_mask]
+        b_values = values_buf.reshape(-1)[valid_mask]
         b_advantages = advantages.reshape(-1)[valid_mask]
         b_returns = returns.reshape(-1)[valid_mask]
 
-        mean_loss = ppo_update(agent, optimizer, b_obs, b_actions, b_logprobs,
-                                b_advantages, b_returns, args, device)
+        ent_coef = entropy_schedule(update, num_updates, args.ent_coef_start,
+                                     args.ent_coef_floor, args.ent_coef_floor_frac)
+        mean_loss = ppo_update(agent, optimizer, b_obs, b_actions, b_logprobs, b_values,
+                                b_advantages, b_returns, ent_coef, args, device)
+
         if len(b_obs):
             logger.update("A", mean_loss=mean_loss, lr=optimizer.param_groups[0]["lr"], rollout=update)
 
@@ -175,7 +202,7 @@ def main():
             elapsed = time.time() - start_time
             print(f"update {update}/{num_updates} | step {global_step} | "
                   f"mean_episode_revenue_A={mean_rev:.1f} | loss={mean_loss:.3f} | "
-                  f"sps={global_step / max(elapsed, 1e-6):.0f}")
+                  f"ent_coef={ent_coef:.5f} | sps={global_step / max(elapsed, 1e-6):.0f}")
             recent_episode_revenue = []
 
     envs.close()
