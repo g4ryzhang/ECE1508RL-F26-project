@@ -219,8 +219,5 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# PPO checkpoints (trained model weights, not source)
-airline_rl_env/ppo/checkpoints/
-
 # Personal reference/scratch material, not part of the project source
 /temp/
