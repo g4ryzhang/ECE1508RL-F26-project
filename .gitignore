@@ -226,3 +226,5 @@ __marimo__/
 /output/
 /sites/
 /tmp/
+
+checkpoints-dqn
