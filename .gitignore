@@ -221,3 +221,8 @@ __marimo__/
 
 # Personal reference/scratch material, not part of the project source
 /temp/
+
+# Generated training visualizations, published Site checkout, and scratch files
+/output/
+/sites/
+/tmp/
