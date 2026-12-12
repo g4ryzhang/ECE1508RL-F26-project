@@ -42,14 +42,17 @@ from policy import load_policy  # noqa: E402
 from common import EVAL_SEED_OFFSET  # noqa: E402  (ppo/common.py; policy.py put ppo/ on sys.path above)
 
 
-def run_match(experiment, spec_a, spec_b, seeds, verbose=True):
+def run_match(experiment, spec_a, spec_b, seeds, verbose=True, capacity=100):
     """One detailed head-to-head match. `verbose=False` suppresses the
     metric-by-metric printout -- used by aggregate.py, which calls this once
     per training seed and only wants the final cross-seed summary printed.
+    `capacity` must match whatever Market.capacity the checkpoints were
+    trained with -- the policy's observation is normalized by capacity, so
+    evaluating at a different one changes what the policy actually sees.
     """
     policy_a, name_a = load_policy(spec_a)
     policy_b, name_b = load_policy(spec_b)
-    env = AirlineEnv(experiment, Market())
+    env = AirlineEnv(experiment, Market(capacity=capacity))
     runs = [summarize(play(env, policy_a, policy_b, seed)) for seed in seeds]
     if verbose:
         print(f"{experiment} | A={name_a} vs B={name_b} | {len(runs)} matched seeds "
@@ -62,7 +65,7 @@ def run_match(experiment, spec_a, spec_b, seeds, verbose=True):
     return runs
 
 
-def run_matrix(experiment, specs_a, specs_b, seeds):
+def run_matrix(experiment, specs_a, specs_b, seeds, capacity=100):
     """Every A-spec x B-spec combination, summarized as a revenue table."""
     seeds = list(seeds)
     cache = {}
@@ -79,7 +82,7 @@ def run_matrix(experiment, specs_a, specs_b, seeds):
         policy_a, name_a = get(spec_a)
         for spec_b in specs_b:
             policy_b, name_b = get(spec_b)
-            env = AirlineEnv(experiment, Market())
+            env = AirlineEnv(experiment, Market(capacity=capacity))
             runs = [summarize(play(env, policy_a, policy_b, seed)) for seed in seeds]
             rev_a = float(np.mean([r['revenue'][0] for r in runs]))
             rev_b = float(np.mean([r['revenue'][1] for r in runs]))
@@ -98,6 +101,8 @@ def parse_args():
     p.add_argument("--seeds", type=int, default=100)
     p.add_argument("--seed-offset", type=int, default=EVAL_SEED_OFFSET,
                     help="start of the held-out seed range, disjoint from training seeds")
+    p.add_argument("--capacity", type=int, default=100,
+                    help="must match the Market.capacity the checkpoints were trained with")
     return p.parse_args()
 
 
@@ -110,8 +115,8 @@ def main():
                else args.policy_b.split(","))
 
     if len(specs_a) == 1 and len(specs_b) == 1:
-        return run_match(args.experiment, specs_a[0], specs_b[0], seeds)
-    return run_matrix(args.experiment, specs_a, specs_b, seeds)
+        return run_match(args.experiment, specs_a[0], specs_b[0], seeds, capacity=args.capacity)
+    return run_matrix(args.experiment, specs_a, specs_b, seeds, capacity=args.capacity)
 
 
 if __name__ == "__main__":
