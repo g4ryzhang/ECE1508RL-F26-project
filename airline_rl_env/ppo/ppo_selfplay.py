@@ -26,7 +26,8 @@ import torch.optim as optim
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from airline_env import AirlineEnv, Market  # noqa: E402
-from logger.airline_logging import add_logging_args, create_experiment_logger, save_final_models  # noqa: E402
+from logger.airline_logging import (add_logging_args, create_experiment_logger,  # noqa: E402
+                                   save_final_models, summarize_posted_actions)
 
 from common import (ActorCritic, EVAL_SEED_OFFSET, GAMMA, REWARD_SCALE,  # noqa: E402
                      compute_gae, entropy_schedule, greedy_action, ppo_update)
@@ -234,9 +235,7 @@ def main():
 
     ep_revenue = np.zeros((args.num_envs, 2), dtype=np.float64)
     recent_revenue = []
-    ep_action_sum = np.zeros((args.num_envs, 2), dtype=np.float64)
-    ep_action_count = np.zeros((args.num_envs, 2), dtype=np.float64)
-    episode_actions = []  # one (mean_action_a, mean_action_b) per completed episode, in order
+    daily_prices = [[] for _ in range(args.num_envs)]
     global_step = 0
     start_time = time.time()
 
@@ -278,9 +277,13 @@ def main():
 
             ep_revenue += rewards
             for i in range(args.num_envs):
+                daily_prices[i].append(infos[i]["prices"])
                 if dones[i]:
                     recent_revenue.append(tuple(ep_revenue[i]))
-                    logger.episode(ep_revenue[i], length=infos[i]["day"], load_factor=infos[i]["load_factor"])
+                    action_stats = summarize_posted_actions(daily_prices[i], env.envs[i].fares)
+                    logger.episode(ep_revenue[i], length=infos[i]["day"], load_factor=infos[i]["load_factor"],
+                                   action_stats=action_stats)
+                    daily_prices[i].clear()
                     ep_revenue[i] = 0.0
                     if args.log_actions:
                         mean_a = ep_action_sum[i, 0] / max(ep_action_count[i, 0], 1.0)

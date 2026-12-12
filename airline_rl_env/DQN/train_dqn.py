@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from airline_rl_env.airline_env import AirlineEnv, Market
 from airline_rl_env.DQN.dqn_agent import DQNAgent
 from airline_rl_env.logger.airline_logging import add_logging_args, create_experiment_logger, save_final_models
+from airline_rl_env.logger.experiment_logger import summarize_actions
 
 
 def _json_compatible(value):
@@ -258,8 +259,9 @@ def train(experiment="E1", episodes=50_000, seed=0, report_every=500,
             if terminated or truncated:
                 break
 
+        action_stats = summarize_actions(dict(zip(logger.agents, episode_actions)))
         logger.episode(info["revenue"], length=info["day"], load_factor=info["load_factor"],
-                       env_seed=seed + episode)
+                       env_seed=seed + episode, action_stats=action_stats)
         for role, agent in zip(logger.agents, agents):
             loss = agent.end_episode(episode)
             if loss is not None:
@@ -268,7 +270,7 @@ def train(experiment="E1", episodes=50_000, seed=0, report_every=500,
         revenue_history[episode] = info["revenue"]
         for i in range(2):
             if episode_actions[i]:
-                action_history[episode, i] = np.mean(episode_actions[i])
+                action_history[episode, i] = action_stats[logger.agents[i]]["mean"]
                 greedy_action_history[episode, i] = np.mean(episode_greedy_actions[i])
         recent_revenue.append(info["revenue"])
         if report_every and (episode + 1) % report_every == 0:

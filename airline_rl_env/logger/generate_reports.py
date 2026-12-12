@@ -15,7 +15,7 @@ from .airline_logging import DEFAULT_LOG_DIR
 from .experiment_logger import diagnostics, report
 
 
-def generate_reports(folders, output_dir, *, window=200, tail=1000, trend=2000, plots=True):
+def generate_reports(folders, output_dir, *, window=None, tail=1000, trend=2000, plots=True):
     """Write a fresh batch of reports under output_dir and return its path."""
     import pandas as pd
 
@@ -46,8 +46,9 @@ def generate_reports(folders, output_dir, *, window=200, tail=1000, trend=2000, 
         staging = Path(tmp) / "reports"
         for experiment, entries in sorted(groups.items()):
             dest = staging / experiment
-            report([folder for folder, _, _ in entries], dest, window=window, tail=tail,
-                   trend=trend, plots=plots)
+            summary, _ = report([folder for folder, _, _ in entries], dest, window=window,
+                                tail=tail, trend=trend, plots=plots)
+            print(f"{experiment} rolling window: {summary['rolling_window'].iat[0]} episodes")
             updates = []
             for folder, config, seed in entries:
                 frame = diagnostics(folder)
@@ -68,7 +69,8 @@ def main():
                         help="select individual run folders instead of discovering all logs")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_LOG_DIR.parent / "reports",
                         help="parent for timestamped report folders (default: project output/reports)")
-    parser.add_argument("--window", type=int, default=200, help="rolling window in episodes")
+    parser.add_argument("--window", type=int, help="rolling window in episodes (default: 200, "
+                        "or one fifth of the shortest run if under 200, with a minimum of 2)")
     parser.add_argument("--tail", type=int, default=1000, help="final episodes used for summary statistics")
     parser.add_argument("--trend", type=int, default=2000, help="final episodes used to estimate revenue trend")
     parser.add_argument("--no-plots", action="store_true", help="write CSV files only")

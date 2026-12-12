@@ -133,6 +133,16 @@ class ScriptSmokeTests(unittest.TestCase):
         log_dir, = (self.folder / "logs").iterdir()
         episodes = list(records(log_dir))
         self.assertTrue(episodes)
+        for row in episodes:
+            actions = row["details"]["action_stats"]
+            for role in ("A", "B"):
+                self.assertTrue(1 <= actions[role]["count"] <= row["length"])
+                self.assertTrue(0 <= actions[role]["mean"] <= 14)
+                self.assertEqual(actions[role]["sd"] is None, actions[role]["count"] == 1)
+            if len(filenames) == 1:  # Fixed B always posts the $250 fare, index 6.
+                self.assertEqual(actions["B"]["mean"], 6)
+                if actions["B"]["count"] > 1:
+                    self.assertEqual(actions["B"]["sd"], 0)
         validation = list(records(log_dir, "evaluation"))
         self.assertEqual([row["eval_seed"] for row in validation], [10_000, 10_001])
         checkpoint = log_dir / "checkpoints" / f"ep_{len(episodes):06d}"

@@ -12,6 +12,9 @@ import shutil
 from pathlib import Path
 from numbers import Integral
 from collections import defaultdict
+from itertools import groupby, islice
+from warnings import warn
+from statistics import fmean, stdev
 
 
 def _scalar(x):
@@ -202,6 +205,16 @@ class ExperimentLogger:
                 env.close()
 
 
+def summarize_actions(actions_by_agent):
+    """Summarize each agent's executed, discrete actions during one episode."""
+    stats = {}
+    for agent, actions in actions_by_agent.items():
+        count = len(actions)
+        mean = fmean(actions) if count else None
+        stats[agent] = dict(count=count, mean=mean, sd=stdev(actions, mean) if count > 1 else None)
+    return stats
+
+
 def records(folder, table="episodes"):
     """Iterate raw JSON rows without pandas. Missing optional tables yield no rows."""
     if table not in ("steps", "updates", "episodes", "evaluation"):
@@ -220,25 +233,55 @@ def _series(rows, agent):
                      dtype=float)
 
 
-def training_metrics(returns, *, window=200, tail=1000, trend=2000):
+def _episode_actions(folder, rows, agents):
+    stats = {r["episode"]: r.get("details", {}).get("action_stats", {}) for r in rows}
+    if all(stats.values()):
+        return stats
+    # Older step traces can supply exact actions and flag inactive airlines via null prices.
+    lengths = {r["episode"]: r["length"] for r in rows}
+    for episode, days in groupby(records(folder, "steps"), key=lambda r: r["episode"]):
+        if episode not in stats or stats[episode]:
+            continue
+        days = [day["details"] for day in days]
+        if lengths[episode] is not None and len(days) != lengths[episode]:
+            continue
+        if all(isinstance(d.get(key), list) and len(d[key]) == len(agents)
+               for d in days for key in ("actions", "prices")):
+            stats[episode] = summarize_actions({
+                agent: [d["actions"][i] for d in days if d["prices"][i] is not None]
+                for i, agent in enumerate(agents)
+            })
+    return stats
+
+
+_DEFAULT_WINDOW = 200
+
+
+def _default_rolling_window(episodes):
+    """Keep the standard window for long histories and show local trends in short ones."""
+    return _DEFAULT_WINDOW if episodes >= _DEFAULT_WINDOW else max(2, episodes // 5)
+
+
+def training_metrics(returns, *, window=None, tail=1000, trend=2000):
     """Return scalar summary and aligned learning curves for one raw return vector."""
     import numpy as np
     import pandas as pd
     r = pd.Series(returns, dtype=float).reset_index(drop=True)
     if r.empty or not np.isfinite(r).all():
         raise ValueError("Expected finite episode returns")
-    w = r.rolling(_int(window, 2))
+    window = _default_rolling_window(len(r)) if window is None else _int(window, 2)
+    w = r.rolling(window)
     history = r.expanding()
     avg = w.mean()
     late = r.tail(_int(tail, 1))
     fit = r.tail(_int(trend, 2))
     slope = np.polyfit(np.arange(len(fit)), fit, 1)[0]*100 if len(fit)>1 else np.nan
-    summary = dict(episodes=len(r), tail_n=len(late), trend_n=len(fit),
+    summary = dict(episodes=len(r), rolling_window=window, tail_n=len(late), trend_n=len(fit),
                    last_mean=late.mean(), last_sd=late.std(),
                    last_cv_pct=100*late.std()/abs(late.mean()) if late.mean() else np.nan,
                    slope_per_100=slope, normalized_auc=r.mean(),
                    max_drawdown=(avg.cummax()-avg).max())
-    curves = pd.DataFrame(dict(episode=np.arange(1,len(r)+1), revenue=r,
+    curves = pd.DataFrame(dict(episode=np.arange(1,len(r)+1), revenue=r, revenue_auc=r.cumsum(),
                                rolling_mean=avg, rolling_sd=w.std(),
                                cumulative_mean=history.mean(), cumulative_sd=history.std()))
     return summary, curves
@@ -266,9 +309,16 @@ def _aggregate(frame, keys, measures):
     return pd.DataFrame(output)
 
 
-def report(folders, output, *, window=200, tail=1000, trend=2000, plots=True):
+def report(folders, output, *, window=None, tail=1000, trend=2000, plots=True):
     """Compare one experiment at a time. Writes CSVs and optional PNGs to a new folder."""
     import pandas as pd
+    if window is None:
+        folders = list(folders)
+        # Read at most 200 records per run to choose one comparable window for all curves.
+        counts = (sum(1 for _ in islice(records(path), _DEFAULT_WINDOW)) for path in folders)
+        window = _default_rolling_window(min(counts, default=0))
+    else:
+        window = _int(window, 2)
     summaries, curves, evaluation = [], [], []
     seen, experiments = set(), set()
     roles = None
@@ -286,10 +336,18 @@ def report(folders, output, *, window=200, tail=1000, trend=2000, plots=True):
         rows = list(records(path))
         if not rows:
             raise ValueError(f"No episodes in {path}")
+        if plots and len(rows) < window:
+            warn(f"{path}: only {len(rows)} completed episode(s) for a {window}-episode window. "
+                 "This run has no full window for rolling mean or sample SD.", stacklevel=2)
         ev = list(records(path, "evaluation"))
+        actions = _episode_actions(path, rows, roles)
         for a in roles + (["mean"] if len(roles)>1 else []):
             labels = dict(experiment=meta["experiment"], config=key[0], seed=key[1], agent=a)
             stats, df = training_metrics(_series(rows,a), window=window, tail=tail, trend=trend)
+            if a in roles:
+                action_stats = [actions[r["episode"]].get(a, {}) for r in rows]
+                for field in ("count", "mean", "sd"):
+                    df["action_" + field] = [s.get(field) for s in action_stats]
             stats["train_seconds"] = (sum(x["seconds"] for x in rows)
                                       if all(x["seconds"] is not None for x in rows) else None)
             summaries.append(dict(**labels, **stats, env_steps=rows[-1]["env_steps"],
@@ -375,10 +433,21 @@ def _plots(dest, c, s, v, window, tail):
                  legend_title=legend_title)
 
     agents = c[c.agent != "mean"]
-    if agents.agent.nunique() > 1:
-        for i, (config, data) in enumerate(agents.groupby("config"), start=1):
-            name = f"agents_{i}_" + re.sub(r"[^a-zA-Z0-9_-]", "_", config)[:80]
-            learning_curves(data, name, f"{data.experiment.iloc[0]}  /  {config}", "agent")
+    for i, (config, data) in enumerate(agents.groupby("config"), start=1):
+        name = f"agents_{i}_" + re.sub(r"[^a-zA-Z0-9_-]", "_", config)[:80]
+        label = f"{data.experiment.iloc[0]}  /  {config}"
+        if data.agent.nunique() > 1:
+            learning_curves(data, name, label, "agent")
+        fig, ax = fig_ax()
+        lines(ax, data, "revenue_auc", "agent")
+        save(fig, ax, name+"_revenue_auc", label+"  •  Cumulative revenue AUC",
+             "Training episode", "Revenue AUC ($ × episodes)")
+        if data["action_mean"].notna().any():
+            fig, ax = fig_ax()
+            lines(ax, data, "action_mean", "agent", spread=("action_sd", "mean"))
+            save(fig, ax, name+"_action_mean", label+"  •  Mean pricing action per episode",
+                 "Training episode", "Fare action index",
+                 legend_title="Shading shows ±1 SD across active days" if ax.collections else None)
 
     for i,(agent, data) in enumerate(c.groupby("agent")):
         name = f"{i+1}_" + re.sub(r"[^a-zA-Z0-9_-]","_",agent)

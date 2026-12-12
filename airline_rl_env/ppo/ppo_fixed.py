@@ -23,7 +23,8 @@ import torch
 import torch.optim as optim
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from logger.airline_logging import add_logging_args, create_experiment_logger, save_final_models  # noqa: E402
+from logger.airline_logging import (add_logging_args, create_experiment_logger,  # noqa: E402
+                                   save_final_models, summarize_posted_actions)
 from airline_env import FixedOpponentEnv, Market  # noqa: E402
 
 from common import (ActorCritic, EVAL_SEED_OFFSET, GAMMA, REWARD_SCALE,  # noqa: E402
@@ -140,6 +141,7 @@ def main():
     next_obs = torch.as_tensor(next_obs_np, dtype=torch.float32, device=device)
 
     ep_return = np.zeros(args.num_envs, dtype=np.float64)
+    daily_prices = [[] for _ in range(args.num_envs)]
     recent_episode_revenue = []
     global_step = 0
     start_time = time.time()
@@ -167,10 +169,15 @@ def main():
 
             ep_return += reward
             for i in range(args.num_envs):
-                if done[i] and not prev_done[i]:
+                if prev_done[i]:
+                    continue  # Vector autoreset did not execute a pricing action.
+                daily_prices[i].append(info["prices"][i])
+                if done[i]:
                     recent_episode_revenue.append(ep_return[i])
                     ep_return[i] = 0.0
-                    logger.episode(info["revenue"][i], length=info["day"][i], load_factor=info["load_factor"][i])
+                    logger.episode(info["revenue"][i], length=info["day"][i], load_factor=info["load_factor"][i],
+                                   action_stats=summarize_posted_actions(daily_prices[i], envs.envs[i].game.fares))
+                    daily_prices[i].clear()
 
             prev_done = done
             next_obs = torch.as_tensor(next_obs_np, dtype=torch.float32, device=device)

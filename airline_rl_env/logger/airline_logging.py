@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from shutil import copyfile
 
-from .experiment_logger import ExperimentLogger
+from .experiment_logger import ExperimentLogger, summarize_actions
 
 
 DEFAULT_LOG_DIR = Path(__file__).resolve().parents[2] / "output" / "runs"
@@ -13,6 +13,15 @@ DEFAULT_LOG_DIR = Path(__file__).resolve().parents[2] / "output" / "runs"
 def add_logging_args(parser):
     parser.add_argument("--log-dir", help="parent directory for per-run logs (default: project output/runs)")
     parser.add_argument("--config-name", help="report label shared by all training seeds of a configuration")
+
+
+def summarize_posted_actions(daily_prices, fares):
+    """Convert actual posted fares to action indices, excluding days after sellout."""
+    indices = {fare: i for i, fare in enumerate(fares)}
+    return summarize_actions({
+        role: [indices[day[i]] for day in daily_prices if day[i] is not None]
+        for i, role in enumerate(("A", "B"))
+    })
 
 
 def create_experiment_logger(game, trainer, seed, params, networks, *, log_dir=None, config_name=None):
