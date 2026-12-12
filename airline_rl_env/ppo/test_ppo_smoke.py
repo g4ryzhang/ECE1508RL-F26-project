@@ -8,13 +8,16 @@ Run with: python test_ppo_smoke.py  (or `python -m unittest` from this dir)
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from airline_env import Market  # noqa: E402
+from logger.experiment_logger import records  # noqa: E402
 
 from common import ActorCritic, compute_gae  # noqa: E402
 from ppo_selfplay import RolloutBuffer, VectorAirlineEnv  # noqa: E402
@@ -121,27 +124,45 @@ def _run_script(name, extra_args):
 
 
 class ScriptSmokeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+
+    def check_logs(self, filenames):
+        log_dir, = (self.folder / "logs").iterdir()
+        episodes = list(records(log_dir))
+        self.assertTrue(episodes)
+        validation = list(records(log_dir, "evaluation"))
+        self.assertEqual([row["eval_seed"] for row in validation], [10_000, 10_001])
+        checkpoint = log_dir / "checkpoints" / f"ep_{len(episodes):06d}"
+        for filename in filenames:
+            self.assertEqual((checkpoint / filename).read_bytes(), (self.folder / filename).read_bytes())
+
     def test_ppo_fixed_runs_end_to_end(self):
         result = _run_script("ppo_fixed.py", [
             "--experiment", "E1", "--total-timesteps", "480", "--num-envs", "4",
             "--num-steps", "30", "--num-minibatches", "2", "--update-epochs", "1",
-            "--eval-seeds", "2", "--checkpoint", os.path.join(PPO_DIR, "checkpoints", "_smoke_fixed.pt"),
+            "--eval-seeds", "2", "--log-dir", str(self.folder / "logs"),
+            "--checkpoint", str(self.folder / "agent_a.pt"),
         ])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Saved checkpoint", result.stdout)
         self.assertNotIn("nan", result.stdout.lower())
+        self.check_logs(["agent_a.pt"])
 
     def test_ppo_selfplay_runs_end_to_end(self):
         result = _run_script("ppo_selfplay.py", [
             "--experiment", "E1", "--total-timesteps", "480", "--num-envs", "4",
             "--num-steps", "30", "--num-minibatches", "2", "--update-epochs", "1",
-            "--eval-seeds", "2",
-            "--checkpoint-a", os.path.join(PPO_DIR, "checkpoints", "_smoke_selfplay_a.pt"),
-            "--checkpoint-b", os.path.join(PPO_DIR, "checkpoints", "_smoke_selfplay_b.pt"),
+            "--eval-seeds", "2", "--log-dir", str(self.folder / "logs"),
+            "--checkpoint-a", str(self.folder / "agent_a.pt"),
+            "--checkpoint-b", str(self.folder / "agent_b.pt"),
         ])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Saved checkpoints", result.stdout)
         self.assertNotIn("nan", result.stdout.lower())
+        self.check_logs(["agent_a.pt", "agent_b.pt"])
 
 
 if __name__ == "__main__":

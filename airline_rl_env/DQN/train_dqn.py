@@ -2,15 +2,21 @@
 import argparse
 from collections import deque
 from pathlib import Path
-
+import sys
+import os
 import numpy as np
+
+# Add the project root so `airline_rl_env` is importable when this file is
+# executed directly (rather than as a module from the project root).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from airline_rl_env.airline_env import AirlineEnv
 from airline_rl_env.DQN.dqn_agent import DQNAgent
+from airline_rl_env.logger.airline_logging import add_logging_args, create_experiment_logger, save_final_models
 
 
 def train(experiment="E3", episodes=50_000, seed=0, report_every=500,
-          save_every=5_000, checkpoint_dir="checkpoints"):
+          save_every=5_000, checkpoint_dir="checkpoints", *, log_dir=None, config_name=None):
     """Train and return two agents plus their per-episode revenue history."""
     env = AirlineEnv(experiment)
     agents = [DQNAgent(env, episodes, seed=seed + 1),
@@ -18,6 +24,12 @@ def train(experiment="E3", episodes=50_000, seed=0, report_every=500,
     recent_revenue = deque(maxlen=max(1, report_every))
     revenue_history = np.zeros((episodes, 2), dtype=np.float64)
     checkpoint_dir = Path(checkpoint_dir)
+    params = dict(episodes=episodes, gamma=agents[0].gamma, learning_rate=agents[0].opt.param_groups[0]["lr"],
+                  replay_capacity=agents[0].buffer.size, reward_divisor=max(env.fares) * env.market.capacity)
+    logger = create_experiment_logger(
+        env, "dqn_selfplay", seed, params, [agent.q for agent in agents],
+        log_dir=log_dir, config_name=config_name,
+    )
 
     for episode in range(episodes):
         obs, info = env.reset(seed=seed + episode)
@@ -41,8 +53,12 @@ def train(experiment="E3", episodes=50_000, seed=0, report_every=500,
             if terminated or truncated:
                 break
 
-        for agent in agents:
-            agent.end_episode(episode)
+        logger.episode(info["revenue"], length=info["day"], load_factor=info["load_factor"],
+                       env_seed=seed + episode)
+        for role, agent in zip(logger.agents, agents):
+            loss = agent.end_episode(episode)
+            if loss is not None:
+                logger.update(role, td_loss=loss, epsilon=agent.epsilon(episode))
 
         revenue_history[episode] = info["revenue"]
         recent_revenue.append(info["revenue"])
@@ -56,8 +72,12 @@ def train(experiment="E3", episodes=50_000, seed=0, report_every=500,
             for i, agent in enumerate(agents):
                 agent.save(checkpoint_dir / f"agent_{'ab'[i]}_{episode + 1}.pt", episode)
 
-    for i, agent in enumerate(agents):
-        agent.save(checkpoint_dir / f"agent_{'ab'[i]}_final.pt", episodes - 1)
+    def save(folder):
+        for name, agent in zip(("agent_a.pt", "agent_b.pt"), agents):
+            agent.save(folder / name, episodes - 1)
+
+    save_final_models(logger, save, {"agent_a.pt": checkpoint_dir / "agent_a_final.pt",
+                                     "agent_b.pt": checkpoint_dir / "agent_b_final.pt"})
     np.save(checkpoint_dir / "revenue_history.npy", revenue_history)
     env.close()
     return agents, revenue_history
@@ -71,10 +91,10 @@ def parse_args():
     parser.add_argument("--report-every", type=int, default=500)
     parser.add_argument("--save-every", type=int, default=5_000)
     parser.add_argument("--checkpoint-dir", default="checkpoints-dqn")
+    add_logging_args(parser)
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    train(args.experiment, args.episodes, args.seed, args.report_every,
-          args.save_every, args.checkpoint_dir)
+    train(**vars(args))

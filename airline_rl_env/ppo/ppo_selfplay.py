@@ -23,6 +23,7 @@ import torch.optim as optim
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from airline_env import AirlineEnv, Market  # noqa: E402
+from logger.airline_logging import add_logging_args, create_experiment_logger, save_final_models  # noqa: E402
 
 from common import (ActorCritic, EVAL_SEED_OFFSET, GAMMA, compute_gae,  # noqa: E402
                      greedy_action, ppo_update)
@@ -120,13 +121,14 @@ def parse_args():
     p.add_argument("--no-anneal-lr", dest="anneal_lr", action="store_false")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--eval-seeds", type=int, default=50)
+    add_logging_args(p)
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--checkpoint-a", default=None)
     p.add_argument("--checkpoint-b", default=None)
     return p.parse_args()
 
 
-def evaluate(agent_a, agent_b, args, device, n_seeds):
+def evaluate(agent_a, agent_b, args, device, n_seeds, *, logger=None):
     """Deterministic (argmax) head-to-head evaluation on held-out seeds."""
     env = AirlineEnv(args.experiment, Market())
     revenue, gaps, load = [], [], []
@@ -142,6 +144,9 @@ def evaluate(agent_a, agent_b, args, device, n_seeds):
             done = terminated or truncated
         revenue.append(info["revenue"])
         load.append(info["load_factor"])
+        if logger is not None:
+            logger.evaluation("self_play_greedy", seed, info["revenue"],
+                              length=info["day"], load_factor=info["load_factor"])
         gaps.extend(abs(x - y) for x, y in prices if x is not None and y is not None)
     revenue = np.array(revenue)
     load = np.array(load)
@@ -188,6 +193,10 @@ def main():
     agent_b = ActorCritic().to(device)  # sequential draws from the same RNG stream, so already != agent_a
     optimizer_a = optim.Adam(agent_a.parameters(), lr=args.learning_rate, eps=1e-5)
     optimizer_b = optim.Adam(agent_b.parameters(), lr=args.learning_rate, eps=1e-5)
+    logger = create_experiment_logger(
+        env.envs[0], "ppo_selfplay", args.seed, dict(vars(args), gamma=GAMMA),
+        [agent_a, agent_b], log_dir=args.log_dir, config_name=args.config_name,
+    )
 
     batch_size = args.num_envs * args.num_steps
     num_updates = max(1, args.total_timesteps // batch_size)
@@ -224,7 +233,7 @@ def main():
             buf_b.actions[step], buf_b.logprobs[step], buf_b.values[step] = (
                 action_b.numpy(), logprob_b.numpy(), value_b.numpy())
 
-            (obs_a_np, obs_b_np), rewards, active, dones, _infos = env.step(
+            (obs_a_np, obs_b_np), rewards, active, dones, infos = env.step(
                 action_a.numpy(), action_b.numpy())
             buf_a.rewards[step], buf_b.rewards[step] = rewards[:, 0], rewards[:, 1]
             # Terminal for THIS agent: it just went inactive (sold out), or the whole episode ended.
@@ -235,6 +244,7 @@ def main():
             for i in range(args.num_envs):
                 if dones[i]:
                     recent_revenue.append(tuple(ep_revenue[i]))
+                    logger.episode(ep_revenue[i], length=infos[i]["day"], load_factor=infos[i]["load_factor"])
                     ep_revenue[i] = 0.0
 
             buf_a.prev_inactive = np.where(dones, False, ~active[:, 0])
@@ -257,6 +267,11 @@ def main():
         # ppo_update's matching positional args.
         loss_a = ppo_update(agent_a, optimizer_a, *buf_a.flatten_valid(adv_a, ret_a), args, device)
         loss_b = ppo_update(agent_b, optimizer_b, *buf_b.flatten_valid(adv_b, ret_b), args, device)
+        for role, loss, buf, optimizer in (("A", loss_a, buf_a, optimizer_a),
+                                           ("B", loss_b, buf_b, optimizer_b)):
+            if buf.valid.any():
+                logger.update(role, mean_loss=loss, lr=optimizer.param_groups[0]["lr"],
+                              rollout=update, training_env_steps=global_step)
 
         if update % args.log_every == 0 or update == num_updates:
             if recent_revenue:
@@ -272,7 +287,7 @@ def main():
 
     env.close()
 
-    stats = evaluate(agent_a, agent_b, args, device, args.eval_seeds)
+    stats = evaluate(agent_a, agent_b, args, device, args.eval_seeds, logger=logger)
     print(f"\nHeld-out self-play eval ({args.eval_seeds} seeds, greedy policies): "
           f"A={stats['revenue_a']:.1f} B={stats['revenue_b']:.1f} "
           f"| load A={stats['load_a']:.2f} B={stats['load_b']:.2f} "
@@ -282,8 +297,12 @@ def main():
     os.makedirs(ckpt_dir, exist_ok=True)
     path_a = args.checkpoint_a or os.path.join(ckpt_dir, f"ppo_selfplay_{args.experiment}_A.pt")
     path_b = args.checkpoint_b or os.path.join(ckpt_dir, f"ppo_selfplay_{args.experiment}_B.pt")
-    torch.save({"kind": "ppo", "state_dict": agent_a.state_dict(), "args": vars(args)}, path_a)
-    torch.save({"kind": "ppo", "state_dict": agent_b.state_dict(), "args": vars(args)}, path_b)
+    def save(folder):
+        for filename, agent in (("agent_a.pt", agent_a), ("agent_b.pt", agent_b)):
+            torch.save({"kind": "ppo", "state_dict": agent.state_dict(), "args": vars(args)},
+                       folder / filename)
+
+    save_final_models(logger, save, {"agent_a.pt": path_a, "agent_b.pt": path_b})
     print(f"Saved checkpoints to {path_a} and {path_b}")
 
 
