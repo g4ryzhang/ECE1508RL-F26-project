@@ -9,7 +9,10 @@ VectorAirlineEnv wrapper, and how rollouts get collected for two
 co-adapting learners including the per-agent sellout mask in RolloutBuffer
 -- is specific to self-play and kept readable top-to-bottom, CleanRL-style.
 
-    python ppo_selfplay.py --experiment E3 --total-timesteps 400000
+    python ppo_selfplay.py --experiment E3
+
+Defaults follow the reference paper's PPO specification (temp/Note.md section
+5) as the common baseline across E1-E4 -- see common.py's module docstring.
 """
 import argparse
 import os
@@ -23,9 +26,11 @@ import torch.optim as optim
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from airline_env import AirlineEnv, Market  # noqa: E402
+from logger.airline_logging import (add_logging_args, create_experiment_logger,  # noqa: E402
+                                   save_final_models, summarize_posted_actions)
 
-from common import (ActorCritic, EVAL_SEED_OFFSET, GAMMA, compute_gae,  # noqa: E402
-                     greedy_action, ppo_update)
+from common import (ActorCritic, EVAL_SEED_OFFSET, GAMMA, REWARD_SCALE,  # noqa: E402
+                     compute_gae, entropy_schedule, greedy_action, ppo_update)
 
 
 class VectorAirlineEnv:
@@ -105,30 +110,49 @@ class VectorAirlineEnv:
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--experiment", choices=["E1", "E2", "E3", "E4"], default="E3")
-    p.add_argument("--total-timesteps", type=int, default=400_000)
-    p.add_argument("--num-envs", type=int, default=16)
+    p.add_argument("--total-timesteps", type=int, default=30_000,
+                    help="1000 episodes x our 30-day horizon, matching the paper's update count")
+    p.add_argument("--num-envs", type=int, default=1,
+                    help="paper uses a single environment -- parallel envs are shown to push "
+                         "PPO toward competition and suppress the dynamics being studied")
     p.add_argument("--num-steps", type=int, default=30, help="rollout length per env per update")
-    p.add_argument("--learning-rate", type=float, default=3e-4)
+    p.add_argument("--learning-rate", type=float, default=2.5e-4)
     p.add_argument("--gae-lambda", type=float, default=0.95)
     p.add_argument("--clip-coef", type=float, default=0.2)
-    p.add_argument("--ent-coef", type=float, default=0.01)
+    p.add_argument("--ent-coef-start", type=float, default=0.03)
+    p.add_argument("--ent-coef-floor", type=float, default=1e-4)
+    p.add_argument("--ent-coef-floor-frac", type=float, default=0.75,
+                    help="fraction of training at which the entropy coefficient reaches its floor")
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--max-grad-norm", type=float, default=0.5)
-    p.add_argument("--update-epochs", type=int, default=4)
-    p.add_argument("--num-minibatches", type=int, default=4)
-    p.add_argument("--anneal-lr", dest="anneal_lr", action="store_true", default=True)
+    p.add_argument("--update-epochs", type=int, default=20)
+    p.add_argument("--num-minibatches", type=int, default=10)
+    p.add_argument("--anneal-lr", dest="anneal_lr", action="store_true", default=False)
     p.add_argument("--no-anneal-lr", dest="anneal_lr", action="store_false")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--eval-seeds", type=int, default=50)
+    add_logging_args(p)
     p.add_argument("--log-every", type=int, default=10)
+    p.add_argument("--capacity", type=int, default=100,
+                    help="per-airline inventory for the whole episode (Market.capacity); "
+                         "for a hyperparameter sweep over inventory size")
+    p.add_argument("--horizon", type=int, default=30,
+                    help="episode length in days; overrides AirlineEnv.horizon on the "
+                         "constructed instances (airline_env.py itself is unchanged) -- "
+                         "for a hyperparameter sweep over episode length. --num-steps should "
+                         "normally be set to match so one episode is exactly one update.")
+    p.add_argument("--log-actions", action="store_true", default=False,
+                    help="also log each episode's mean fare index per agent (masked to that "
+                         "agent's active days), for a collusion-index-over-training analysis")
     p.add_argument("--checkpoint-a", default=None)
     p.add_argument("--checkpoint-b", default=None)
     return p.parse_args()
 
 
-def evaluate(agent_a, agent_b, args, device, n_seeds):
+def evaluate(agent_a, agent_b, args, device, n_seeds, *, logger=None):
     """Deterministic (argmax) head-to-head evaluation on held-out seeds."""
-    env = AirlineEnv(args.experiment, Market())
+    env = AirlineEnv(args.experiment, Market(capacity=args.capacity))
+    env.horizon = args.horizon
     revenue, gaps, load = [], [], []
     for seed in range(EVAL_SEED_OFFSET, EVAL_SEED_OFFSET + n_seeds):
         obs, info = env.reset(seed=seed)
@@ -142,6 +166,9 @@ def evaluate(agent_a, agent_b, args, device, n_seeds):
             done = terminated or truncated
         revenue.append(info["revenue"])
         load.append(info["load_factor"])
+        if logger is not None:
+            logger.evaluation("self_play_greedy", seed, info["revenue"],
+                              length=info["day"], load_factor=info["load_factor"])
         gaps.extend(abs(x - y) for x, y in prices if x is not None and y is not None)
     revenue = np.array(revenue)
     load = np.array(load)
@@ -171,8 +198,8 @@ class RolloutBuffer:
     def flatten_valid(self, advantages, returns):
         mask = self.valid.reshape(-1) > 0.5
         return (self.obs.reshape(-1, 5)[mask], self.actions.reshape(-1)[mask],
-                self.logprobs.reshape(-1)[mask], advantages.reshape(-1)[mask],
-                returns.reshape(-1)[mask])
+                self.logprobs.reshape(-1)[mask], self.values.reshape(-1)[mask],
+                advantages.reshape(-1)[mask], returns.reshape(-1)[mask])
 
 
 def main():
@@ -182,12 +209,19 @@ def main():
     torch.manual_seed(args.seed)
     device = torch.device("cpu")
 
-    env = VectorAirlineEnv(args.num_envs, experiment=args.experiment, seed=args.seed)
+    env = VectorAirlineEnv(args.num_envs, experiment=args.experiment,
+                            market=Market(capacity=args.capacity), seed=args.seed)
+    for sub_env in env.envs:
+        sub_env.horizon = args.horizon
 
     agent_a = ActorCritic().to(device)
     agent_b = ActorCritic().to(device)  # sequential draws from the same RNG stream, so already != agent_a
     optimizer_a = optim.Adam(agent_a.parameters(), lr=args.learning_rate, eps=1e-5)
     optimizer_b = optim.Adam(agent_b.parameters(), lr=args.learning_rate, eps=1e-5)
+    logger = create_experiment_logger(
+        env.envs[0], "ppo_selfplay", args.seed, dict(vars(args), gamma=GAMMA),
+        [agent_a, agent_b], log_dir=args.log_dir, config_name=args.config_name,
+    )
 
     batch_size = args.num_envs * args.num_steps
     num_updates = max(1, args.total_timesteps // batch_size)
@@ -201,6 +235,7 @@ def main():
 
     ep_revenue = np.zeros((args.num_envs, 2), dtype=np.float64)
     recent_revenue = []
+    daily_prices = [[] for _ in range(args.num_envs)]
     global_step = 0
     start_time = time.time()
 
@@ -224,18 +259,39 @@ def main():
             buf_b.actions[step], buf_b.logprobs[step], buf_b.values[step] = (
                 action_b.numpy(), logprob_b.numpy(), value_b.numpy())
 
-            (obs_a_np, obs_b_np), rewards, active, dones, _infos = env.step(
+            if args.log_actions:
+                # Only count a day this agent was actually still active to post a real
+                # fare on (same mask buf_*.valid uses for PPO training itself).
+                ep_action_sum[:, 0] += action_a.numpy() * buf_a.valid[step]
+                ep_action_sum[:, 1] += action_b.numpy() * buf_b.valid[step]
+                ep_action_count[:, 0] += buf_a.valid[step]
+                ep_action_count[:, 1] += buf_b.valid[step]
+
+            (obs_a_np, obs_b_np), rewards, active, dones, infos = env.step(
                 action_a.numpy(), action_b.numpy())
-            buf_a.rewards[step], buf_b.rewards[step] = rewards[:, 0], rewards[:, 1]
+            # Training signal only (normalized); the logging below stays in real dollars.
+            buf_a.rewards[step], buf_b.rewards[step] = rewards[:, 0] / REWARD_SCALE, rewards[:, 1] / REWARD_SCALE
             # Terminal for THIS agent: it just went inactive (sold out), or the whole episode ended.
             buf_a.dones[step] = (~active[:, 0]) | dones
             buf_b.dones[step] = (~active[:, 1]) | dones
 
             ep_revenue += rewards
             for i in range(args.num_envs):
+                daily_prices[i].append(infos[i]["prices"])
                 if dones[i]:
                     recent_revenue.append(tuple(ep_revenue[i]))
+                    action_stats = summarize_posted_actions(daily_prices[i], env.envs[i].fares)
+                    logger.episode(ep_revenue[i], length=infos[i]["day"], load_factor=infos[i]["load_factor"],
+                                   action_stats=action_stats)
+                    daily_prices[i].clear()
                     ep_revenue[i] = 0.0
+                    if args.log_actions:
+                        mean_a = ep_action_sum[i, 0] / max(ep_action_count[i, 0], 1.0)
+                        mean_b = ep_action_sum[i, 1] / max(ep_action_count[i, 1], 1.0)
+                        episode_actions.append((mean_a, mean_b))
+                        print(f"ACTIONLOG ep={len(episode_actions)} action_a={mean_a:.4f} action_b={mean_b:.4f}")
+                        ep_action_sum[i] = 0.0
+                        ep_action_count[i] = 0.0
 
             buf_a.prev_inactive = np.where(dones, False, ~active[:, 0])
             buf_b.prev_inactive = np.where(dones, False, ~active[:, 1])
@@ -252,11 +308,20 @@ def main():
         adv_b, ret_b = compute_gae(buf_b.rewards, buf_b.values, buf_b.dones, next_value_b,
                                     gamma=GAMMA, gae_lambda=args.gae_lambda)
 
-        # Each flatten_valid(...) call returns (obs, actions, logprobs, advantages, returns)
-        # for exactly this agent's kept (non-skipped) transitions -- unpacked straight into
-        # ppo_update's matching positional args.
-        loss_a = ppo_update(agent_a, optimizer_a, *buf_a.flatten_valid(adv_a, ret_a), args, device)
-        loss_b = ppo_update(agent_b, optimizer_b, *buf_b.flatten_valid(adv_b, ret_b), args, device)
+
+        ent_coef = entropy_schedule(update, num_updates, args.ent_coef_start,
+                                     args.ent_coef_floor, args.ent_coef_floor_frac)
+        # Each flatten_valid(...) call returns (obs, actions, logprobs, values, advantages,
+        # returns) for exactly this agent's kept (non-skipped) transitions -- unpacked
+        # straight into ppo_update's matching positional args.
+        loss_a = ppo_update(agent_a, optimizer_a, *buf_a.flatten_valid(adv_a, ret_a), ent_coef, args, device)
+        loss_b = ppo_update(agent_b, optimizer_b, *buf_b.flatten_valid(adv_b, ret_b), ent_coef, args, device)
+
+        for role, loss, buf, optimizer in (("A", loss_a, buf_a, optimizer_a),
+                                           ("B", loss_b, buf_b, optimizer_b)):
+            if buf.valid.any():
+                logger.update(role, mean_loss=loss, lr=optimizer.param_groups[0]["lr"],
+                              rollout=update, training_env_steps=global_step)
 
         if update % args.log_every == 0 or update == num_updates:
             if recent_revenue:
@@ -267,12 +332,12 @@ def main():
             print(f"update {update}/{num_updates} | step {global_step} | "
                   f"mean_episode_revenue A={mean_rev[0]:.1f} B={mean_rev[1]:.1f} | "
                   f"loss_a={loss_a:.3f} loss_b={loss_b:.3f} | "
-                  f"sps={global_step / max(elapsed, 1e-6):.0f}")
+                  f"ent_coef={ent_coef:.5f} | sps={global_step / max(elapsed, 1e-6):.0f}")
             recent_revenue = []
 
     env.close()
 
-    stats = evaluate(agent_a, agent_b, args, device, args.eval_seeds)
+    stats = evaluate(agent_a, agent_b, args, device, args.eval_seeds, logger=logger)
     print(f"\nHeld-out self-play eval ({args.eval_seeds} seeds, greedy policies): "
           f"A={stats['revenue_a']:.1f} B={stats['revenue_b']:.1f} "
           f"| load A={stats['load_a']:.2f} B={stats['load_b']:.2f} "
@@ -282,8 +347,12 @@ def main():
     os.makedirs(ckpt_dir, exist_ok=True)
     path_a = args.checkpoint_a or os.path.join(ckpt_dir, f"ppo_selfplay_{args.experiment}_A.pt")
     path_b = args.checkpoint_b or os.path.join(ckpt_dir, f"ppo_selfplay_{args.experiment}_B.pt")
-    torch.save({"kind": "ppo", "state_dict": agent_a.state_dict(), "args": vars(args)}, path_a)
-    torch.save({"kind": "ppo", "state_dict": agent_b.state_dict(), "args": vars(args)}, path_b)
+    def save(folder):
+        for filename, agent in (("agent_a.pt", agent_a), ("agent_b.pt", agent_b)):
+            torch.save({"kind": "ppo", "state_dict": agent.state_dict(), "args": vars(args)},
+                       folder / filename)
+
+    save_final_models(logger, save, {"agent_a.pt": path_a, "agent_b.pt": path_b})
     print(f"Saved checkpoints to {path_a} and {path_b}")
 
 

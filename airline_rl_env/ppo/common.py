@@ -7,8 +7,14 @@ differs meaningfully between a single learner vs. a stationary opponent and
 two learners updating each other's environment) is intentionally kept
 duplicated and readable top-to-bottom, CleanRL-style. But the PPO minibatch
 update itself is pure tensor math, identical in both settings -- keeping one
-copy here means a fix (e.g. the NaN-std and gradient-domination issues this
-implementation hit during testing) only has to happen once.
+copy here means a fix only has to happen once.
+
+Hyperparameters here follow the reference paper's PPO specification
+(temp/Note.md section 5) as the common baseline for every experiment (E1-E4),
+so that E1-vs-E2-vs-E3 comparisons differ only in the environment's demand
+model, not also in how training was tuned. Per-experiment deltas (e.g. a
+larger total-timesteps budget for a harder experiment) should be documented
+at the point they're set, not silently baked in here.
 """
 import numpy as np
 import torch
@@ -17,6 +23,12 @@ from torch.distributions import Categorical
 
 GAMMA = 1.0  # README: undiscounted revenue is the objective; episodes are always finite-horizon.
 EVAL_SEED_OFFSET = 10_000  # held-out eval seeds start here, disjoint from any reasonable training --seed.
+
+REWARD_SCALE = 100 * 450  # Market().capacity x AirlineEnv.fares[-1]: a safe upper bound on any
+# single day's revenue for one airline (selling its entire remaining capacity at the top fare).
+# The paper normalizes rewards to [0, 1] via min/max possible reward; this is the equivalent
+# bound for our default Market(). Normalizing by it is what makes the paper's combined
+# (non-separated) gradient clipping safe here -- see ppo_update's clip_grad_norm_ call.
 
 
 def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
@@ -72,6 +84,21 @@ def load_ppo_checkpoint(checkpoint, device=torch.device("cpu")):
     return lambda obs: greedy_action(agent, obs, device)
 
 
+def entropy_schedule(update, num_updates, start=0.03, floor=1e-4, floor_frac=0.75):
+    """Exponential decay from `start` to `floor`, reaching the floor at
+    `floor_frac` of the way through training (temp/Note.md section 5):
+
+        ent_coef(e) = max(floor, start * (floor / start) ** (e / (floor_frac * E)))
+
+    `update` is the 1-indexed update/episode counter training loops already
+    use; `num_updates` is the total planned for this run (E). Tie this to the
+    real training length -- a run that's shortened or extended should pass
+    its own `num_updates` so the schedule stretches with it.
+    """
+    progress = (update - 1) / max(1, floor_frac * num_updates)
+    return max(floor, start * (floor / start) ** progress)
+
+
 def compute_gae(rewards, values, dones, next_value, gamma=1.0, gae_lambda=0.95):
     """Standard GAE(lambda). rewards/values/dones have shape (T, N); next_value is (N,).
 
@@ -94,20 +121,25 @@ def compute_gae(rewards, values, dones, next_value, gamma=1.0, gae_lambda=0.95):
     return advantages, returns
 
 
-def ppo_update(agent, optimizer, obs, actions, logprobs, advantages, returns, args, device):
+def ppo_update(agent, optimizer, obs, actions, logprobs, values, advantages, returns, ent_coef, args, device):
     """One PPO update (several epochs of clipped-surrogate minibatch SGD) over a
     single agent's already-flattened, already-valid-masked rollout.
 
-    `args` only needs clip_coef, ent_coef, vf_coef, max_grad_norm, update_epochs
-    and num_minibatches -- both training scripts' argparse CLIs define all six
-    with the same names and meaning. Returns the mean loss over every
-    minibatch in this update (not just the last one), which is what's worth
-    logging: any single minibatch's loss swings wildly update to update and
-    isn't representative on its own.
+    `values` are the pre-update value estimates from rollout time (needed for
+    clipped value loss, below). `ent_coef` is passed explicitly rather than
+    read from `args` because it follows `entropy_schedule` above and changes
+    every update. `args` otherwise only needs clip_coef, vf_coef,
+    max_grad_norm, update_epochs and num_minibatches -- both training
+    scripts' argparse CLIs define all five with the same names and meaning.
+
+    Returns the mean loss over every minibatch in this update (not just the
+    last one), which is what's worth logging: any single minibatch's loss
+    swings wildly update to update and isn't representative on its own.
     """
     obs_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
     actions_t = torch.as_tensor(actions, dtype=torch.long, device=device)
     logprobs_t = torch.as_tensor(logprobs, dtype=torch.float32, device=device)
+    values_t = torch.as_tensor(values, dtype=torch.float32, device=device)
     advantages_t = torch.as_tensor(advantages, dtype=torch.float32, device=device)
     returns_t = torch.as_tensor(returns, dtype=torch.float32, device=device)
 
@@ -138,19 +170,27 @@ def ppo_update(agent, optimizer, obs, actions, logprobs, advantages, returns, ar
             pg_loss1 = -mb_adv * ratio
             pg_loss2 = -mb_adv * torch.clamp(ratio, 1 - args.clip_coef, 1 + args.clip_coef)
             pg_loss = torch.max(pg_loss1, pg_loss2).mean()
-            v_loss = 0.5 * ((newvalue - returns_t[mb]) ** 2).mean()
+
+            # Clipped value loss: the update can't move the value estimate for a
+            # transition by more than clip_coef in one step, same spirit as the
+            # policy clip above -- matches the paper's "value loss, with clipping".
+            v_unclipped = (newvalue - returns_t[mb]) ** 2
+            v_clipped_pred = values_t[mb] + torch.clamp(
+                newvalue - values_t[mb], -args.clip_coef, args.clip_coef)
+            v_clipped = (v_clipped_pred - returns_t[mb]) ** 2
+            v_loss = 0.5 * torch.max(v_unclipped, v_clipped).mean()
+
             entropy_loss = entropy.mean()
-            loss = pg_loss - args.ent_coef * entropy_loss + args.vf_coef * v_loss
+            loss = pg_loss - ent_coef * entropy_loss + args.vf_coef * v_loss
 
             optimizer.zero_grad()
             loss.backward()
-            # Clipped separately: revenue (and so the value loss) is ~10^4 in this env,
-            # dwarfing the advantage-normalized policy loss. A single combined
-            # clip_grad_norm_ over all parameters rescales by the critic's huge norm and
-            # crushes the actor's gradient to ~0, silently preventing the policy from
-            # ever moving. Clipping each sub-network against its own norm avoids that.
-            nn.utils.clip_grad_norm_(agent.actor.parameters(), args.max_grad_norm)
-            nn.utils.clip_grad_norm_(agent.critic.parameters(), args.max_grad_norm)
+            # Combined clip (matches the paper): safe here because rewards are
+            # normalized by REWARD_SCALE before training (see the training scripts),
+            # which keeps the value loss gradient from dwarfing the policy gradient --
+            # verified empirically (actor/critic gradient norms became comparable,
+            # vs. a ~10^5x imbalance under raw dollar-scale rewards).
+            nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm)
             optimizer.step()
 
             loss_sum += loss.item()

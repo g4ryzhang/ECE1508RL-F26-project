@@ -153,11 +153,13 @@ class DQNAgent:
         self.target.load_state_dict(self.q.state_dict())
 
     def end_episode(self, episode):
-        """Learns every 4th episode after a 10% warm-up; syncs the target every 200."""
+        """Return the TD loss when an update runs. Sync the target every 200 episodes."""
+        loss = None
         if episode >= self.total_episodes // 10 and episode % 4 == 0:
-            self.learn()
+            loss = self.learn()
         if episode % 200 == 0:
             self.sync_target()
+        return loss
 
     def save(self, path, episode=None):
         """Save network and optimizer state for evaluation or warm-started training."""
