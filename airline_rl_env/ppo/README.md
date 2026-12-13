@@ -14,7 +14,7 @@ cd ppo
 
 | File | What it does |
 |---|---|
-| `common.py` | Shared, environment-agnostic PPO building blocks: the `ActorCritic` MLP, GAE advantage estimation, the minibatch PPO update step, `greedy_action`/`load_ppo_checkpoint` helpers, and two shared constants (`GAMMA`, `EVAL_SEED_OFFSET`). Both training scripts import from here, and `load_ppo_checkpoint` is also the hook `../experiments/policy.py` calls into so PPO checkpoints work in cross-algorithm evaluation. |
+| `common.py` | Shared, environment-agnostic PPO building blocks: the `ActorCritic` MLP, GAE advantage estimation, the minibatch PPO update step, the `greedy_action` helper, and two shared constants (`GAMMA`, `EVAL_SEED_OFFSET`). Both training scripts import from here. |
 | `ppo_fixed.py` | **Stage 1.** Trains one PPO agent (airline A) against a constant-fare airline B, using `FixedOpponentEnv` + `gymnasium.vector.SyncVectorEnv`. |
 | `ppo_selfplay.py` | **Stage 2.** Trains two independent PPO agents (A and B) against each other through the joint `AirlineEnv` API, each with its own network, optimizer, and rollout buffer. Also defines `VectorAirlineEnv`, which batches N independent `AirlineEnv` games for self-play (needed because `AirlineEnv` isn't a `gym.Env`, so `gymnasium.vector` doesn't apply to it directly) -- kept in this file since it has exactly one caller. |
 | `test_ppo_smoke.py` | Correctness tests: network/GAE shape checks, a hand-computed GAE check, `VectorAirlineEnv` autoreset behavior, a targeted check of the per-agent sellout-masking logic (see below), and end-to-end smoke runs of both training scripts. |
@@ -22,7 +22,7 @@ cd ppo
 
 Only `common.py` is shared between the two training scripts. Each script's *rollout-collection loop* — how transitions actually get gathered, which differs meaningfully between "one learner vs. a stationary opponent" and "two learners simultaneously updating each other's environment" — is intentionally kept separate and readable top-to-bottom, CleanRL-style.
 
-Evaluating trained checkpoints (including against other algorithms, like DQN once it exists) lives one level up, in `../experiments/` — see that folder's README. Checkpoints saved here carry `"kind": "ppo"` so that layer knows how to load them.
+Checkpoints saved here carry `"kind": "ppo"`.
 
 ## Running training
 
@@ -62,32 +62,11 @@ Common flags (same names on both scripts) — **defaults match the reference pap
 
 Per-experiment tuning (e.g. a larger `--total-timesteps` for a harder experiment) is expected and fine — just document the reason at the point you set it, rather than letting configs silently diverge.
 
-## Evaluating a checkpoint
-
-```sh
-cd ../experiments
-
-# PPO (trained vs $250) against a different fixed fare
-python evaluate.py ../ppo/checkpoints/ppo_fixed_E3_250.pt fixed:300 --experiment E3
-
-# Does it actually beat acting randomly?
-python evaluate.py ../ppo/checkpoints/ppo_fixed_E3_250.pt random --experiment E3
-
-# Sweep airline A against every fixed fare $100-$450
-python evaluate.py ../ppo/checkpoints/ppo_fixed_E3_250.pt sweep --experiment E3
-
-# Two self-play checkpoints head-to-head
-python evaluate.py ../ppo/checkpoints/ppo_selfplay_E3_A.pt ../ppo/checkpoints/ppo_selfplay_E3_B.pt --experiment E3
-```
-
-See `../experiments/README.md` for the full matched-seed evaluation CLI, including running a whole matrix of matchups (any mix of fixed fares, random, and checkpoints from any algorithm) in one command.
-
 ## Running the tests
 
 ```sh
-python -m unittest -v               # from airline_rl_env/: the original environment tests
-cd ppo && python test_ppo_smoke.py   # the PPO tests
-cd ../experiments && python test_experiments_smoke.py  # the cross-algorithm policy/eval tests
+cd airline_rl_env && python -m unittest discover -s tests -v   # the original environment tests
+cd ppo && python test_ppo_smoke.py                             # the PPO tests
 ```
 
 ## Design notes worth knowing before you dig in
@@ -102,7 +81,7 @@ cd ../experiments && python test_experiments_smoke.py  # the cross-algorithm pol
 
 ## What we've found so far
 
-**Caveat on everything below: these are single-training-seed observations.** The reference paper notes (`../../temp/Note.md`) specifically warn that self-play results "vary a lot between seeds" and that "one seed proves nothing." Use `../experiments/run_seeds.py` + `../experiments/aggregate.py` to check whether a finding below holds up across multiple training seeds before treating it as a property of the environment rather than of one run.
+**Caveat on everything below: these are single-training-seed observations.** The reference paper notes (`../../temp/Note.md`) specifically warn that self-play results "vary a lot between seeds" and that "one seed proves nothing." Train additional seeds and compare `logger`/`generate_reports.py` output across them before treating a finding below as a property of the environment rather than of one run.
 
 All results below use the current paper-matching baseline (single environment, 30,000 steps/1,000 episodes) — see "Why these defaults" above.
 

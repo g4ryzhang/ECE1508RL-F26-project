@@ -71,17 +71,6 @@ def greedy_action(agent, obs, device=torch.device("cpu")):
         return int(agent.actor(t_obs).argmax(dim=-1).item())
 
 
-def load_ppo_checkpoint(checkpoint, device=torch.device("cpu")):
-    """Build an ActorCritic from a checkpoint dict (as saved by ppo_fixed.py /
-    ppo_selfplay.py: {"kind": "ppo", "state_dict": ..., "args": ...}) and
-    return a greedy policy callable, obs -> action index in [0, 14]. This is
-    the one place PPO-specific checkpoint loading lives, so
-    experiments/policy.py's dispatch-by-kind logic can stay generic.
-    """
-    agent = ActorCritic().to(device)
-    agent.load_state_dict(checkpoint["state_dict"])
-    agent.eval()
-    return lambda obs: greedy_action(agent, obs, device)
 
 
 def entropy_schedule(update, num_updates, start=0.03, floor=1e-4, floor_frac=0.75):
