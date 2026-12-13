@@ -10,6 +10,8 @@ Each completed market episode contributes one row with A and B revenue in dollar
 
 Both PPO trainers log one result per market seed from their existing greedy evaluation (50 seeds starting at 10000 by default). To compare runs, pass their printed paths to `report()` as shown in section 6.
 
+DQN logs the final pair's greedy self-play under `self_play_greedy` in `evaluation.jsonl`. Set `--eval-seeds` to choose the number of validation episodes (default 100). The seed range starts at 2,000,000 or immediately after the last training seed, whichever is greater. Use `--eval-seeds 1` for deterministic E1. The report gives each airline's mean revenue and sample SD in `evaluation_by_seed.csv`. The separate `--benchmark-episodes` option controls the constant-fare reference estimates.
+
 
 ## 1. Import existing history
 

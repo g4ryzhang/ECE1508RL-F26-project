@@ -207,8 +207,10 @@ def evaluation(agents, revenue_history, experiment, seed,
 
 def train(experiment="E1", episodes=50_000, seed=0, report_every=500,
           save_every=5_000, checkpoint_dir="checkpoints", evaluate=True,
-          benchmark_episodes=100, capacity=100, log_dir=None, config_name=None):
+          benchmark_episodes=100, capacity=100, log_dir=None, config_name=None, *, eval_seeds=100):
     """Train and return two agents plus their per-episode revenue history."""
+    if evaluate and eval_seeds < 1:
+        raise ValueError("eval_seeds must be at least 1")
     market = Market(capacity=capacity)
     env = AirlineEnv(experiment, market)
     agents = [DQNAgent(env, episodes, seed=seed + 1),
@@ -304,6 +306,19 @@ def train(experiment="E1", episodes=50_000, seed=0, report_every=500,
                 results["training_collusion_index"])
         benchmark = results["benchmarks"]
         baseline = results["baseline"]
+        # Use a common validation set across runs, beyond this run's training seeds.
+        first_seed = max(2_000_000, seed + episodes)
+        for validation_seed in range(first_seed, first_seed + eval_seeds):
+            if validation_seed == results["protocol"]["evaluation_seed"]:
+                trajectory = baseline["trajectory"]
+            else:
+                trajectory = run_greedy_episode(agents, experiment, validation_seed, market=market)
+            final_day = trajectory[-1]
+            logger.evaluation(
+                "self_play_greedy", validation_seed, final_day["cumulative_revenue"],
+                length=final_day["timestep"],
+                load_factor=[1 - seats / market.capacity for seats in final_day["remaining"]],
+            )
         print("paper-style evaluation | "
               f"capacity {capacity} | Nash ${benchmark['nash_fare']} | "
               f"monopoly ${benchmark['monopoly_fare']} | "
@@ -323,10 +338,12 @@ def parse_args():
     add_logging_args(parser)
     parser.add_argument("--benchmark-episodes", type=int, default=100,
                         help="held-out episodes used to estimate Nash/monopoly profits")
+    parser.add_argument("--eval-seeds", type=int, default=100,
+                        help="demand seeds for logged validation of the final greedy DQN pair")
     parser.add_argument("--capacity", type=int, default=100,
                         help="starting seats per airline")
     parser.add_argument("--skip-evaluation", action="store_true",
-                        help="skip the paper-style greedy/deviation evaluation")
+                        help="skip final policy validation and the paper-style evaluation")
     return parser.parse_args()
 
 
@@ -334,4 +351,4 @@ if __name__ == "__main__":
     args = parse_args()
     train(args.experiment, args.episodes, args.seed, args.report_every,
           args.save_every, args.checkpoint_dir, not args.skip_evaluation,
-          args.benchmark_episodes, args.capacity, args.log_dir, args.config_name)
+          args.benchmark_episodes, args.capacity, args.log_dir, args.config_name, eval_seeds=args.eval_seeds)
