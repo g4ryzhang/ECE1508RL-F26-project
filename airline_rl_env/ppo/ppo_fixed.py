@@ -23,6 +23,8 @@ import torch
 import torch.optim as optim
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from logger.airline_logging import (add_logging_args, create_experiment_logger,  # noqa: E402
+                                   save_final_models, summarize_posted_actions)
 from airline_env import FixedOpponentEnv, Market  # noqa: E402
 
 from common import (ActorCritic, EVAL_SEED_OFFSET, GAMMA, REWARD_SCALE,  # noqa: E402
@@ -54,6 +56,7 @@ def parse_args():
     p.add_argument("--no-anneal-lr", dest="anneal_lr", action="store_false")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--eval-seeds", type=int, default=50)
+    add_logging_args(p)
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--capacity", type=int, default=100,
                     help="per-airline inventory for the whole episode (Market.capacity); "
@@ -67,7 +70,7 @@ def parse_args():
     return p.parse_args()
 
 
-def evaluate(agent, args, device, n_seeds):
+def evaluate(agent, args, device, n_seeds, *, logger=None):
     """Deterministic (argmax) evaluation on held-out seeds, disjoint from training seeds."""
     env = FixedOpponentEnv(fixed_fare=args.fixed_fare, experiment=args.experiment,
                             market=Market(capacity=args.capacity))
@@ -82,6 +85,9 @@ def evaluate(agent, args, device, n_seeds):
             done = terminated or truncated
         revenues_a.append(info["revenue"][0])
         revenues_b.append(info["revenue"][1])
+        if logger is not None:
+            logger.evaluation(f"greedy_vs_fixed_{args.fixed_fare}", seed, info["revenue"],
+                              length=info["day"], load_factor=info["load_factor"])
     return float(np.mean(revenues_a)), float(np.mean(revenues_b))
 
 
@@ -102,6 +108,10 @@ def main():
 
     agent = ActorCritic().to(device)
     optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
+    logger = create_experiment_logger(
+        envs.envs[0].game, f"ppo_fixed_{args.fixed_fare}", args.seed, dict(vars(args), gamma=GAMMA),
+        [agent], log_dir=args.log_dir, config_name=args.config_name,
+    )
 
     batch_size = args.num_envs * args.num_steps
     num_updates = max(1, args.total_timesteps // batch_size)
@@ -131,6 +141,7 @@ def main():
     next_obs = torch.as_tensor(next_obs_np, dtype=torch.float32, device=device)
 
     ep_return = np.zeros(args.num_envs, dtype=np.float64)
+    daily_prices = [[] for _ in range(args.num_envs)]
     recent_episode_revenue = []
     global_step = 0
     start_time = time.time()
@@ -151,16 +162,22 @@ def main():
             logprobs_buf[step] = logprob.numpy()
             values_buf[step] = value.numpy()
 
-            next_obs_np, reward, terminated, truncated, _info = envs.step(action.numpy())
+            next_obs_np, reward, terminated, truncated, info = envs.step(action.numpy())
             done = np.logical_or(terminated, truncated)
             rewards_buf[step] = reward / REWARD_SCALE  # training signal only; logging below stays in real dollars
             dones_buf[step] = done
 
             ep_return += reward
             for i in range(args.num_envs):
-                if done[i] and not prev_done[i]:
+                if prev_done[i]:
+                    continue  # Vector autoreset did not execute a pricing action.
+                daily_prices[i].append(info["prices"][i])
+                if done[i]:
                     recent_episode_revenue.append(ep_return[i])
                     ep_return[i] = 0.0
+                    logger.episode(info["revenue"][i], length=info["day"][i], load_factor=info["load_factor"][i],
+                                   action_stats=summarize_posted_actions(daily_prices[i], envs.envs[i].game.fares))
+                    daily_prices[i].clear()
 
             prev_done = done
             next_obs = torch.as_tensor(next_obs_np, dtype=torch.float32, device=device)
@@ -184,6 +201,9 @@ def main():
         mean_loss = ppo_update(agent, optimizer, b_obs, b_actions, b_logprobs, b_values,
                                 b_advantages, b_returns, ent_coef, args, device)
 
+        if len(b_obs):
+            logger.update("A", mean_loss=mean_loss, lr=optimizer.param_groups[0]["lr"], rollout=update)
+
         if update % args.log_every == 0 or update == num_updates:
             mean_rev = float(np.mean(recent_episode_revenue)) if recent_episode_revenue else float("nan")
             elapsed = time.time() - start_time
@@ -194,7 +214,7 @@ def main():
 
     envs.close()
 
-    rev_a, rev_b = evaluate(agent, args, device, args.eval_seeds)
+    rev_a, rev_b = evaluate(agent, args, device, args.eval_seeds, logger=logger)
     print(f"\nHeld-out eval ({args.eval_seeds} seeds, greedy policy): "
           f"A(PPO)={rev_a:.1f} vs B(${args.fixed_fare} fixed)={rev_b:.1f} "
           f"| advantage A-B={rev_a - rev_b:.1f}")
@@ -202,8 +222,11 @@ def main():
     checkpoint = args.checkpoint or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "checkpoints",
         f"ppo_fixed_{args.experiment}_{args.fixed_fare}.pt")
-    os.makedirs(os.path.dirname(checkpoint), exist_ok=True)
-    torch.save({"kind": "ppo", "state_dict": agent.state_dict(), "args": vars(args)}, checkpoint)
+    def save(folder):
+        torch.save({"kind": "ppo", "state_dict": agent.state_dict(), "args": vars(args)},
+                   folder / "agent_a.pt")
+
+    save_final_models(logger, save, {"agent_a.pt": checkpoint})
     print(f"Saved checkpoint to {checkpoint}")
 
 

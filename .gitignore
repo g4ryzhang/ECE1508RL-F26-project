@@ -230,3 +230,5 @@ airline_rl_env/ppo/checkpoints/
 /output/
 /sites/
 /tmp/
+
+checkpoints-dqn
