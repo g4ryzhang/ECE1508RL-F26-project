@@ -309,9 +309,52 @@ def _aggregate(frame, keys, measures):
     return pd.DataFrame(output)
 
 
-def report(folders, output, *, window=None, tail=1000, trend=2000, plots=True):
+def _collusion_curve(meta, rows, benchmarks, benchmark_episodes):
+    """Benchmark a market once, then score each joint episode on its logged dollar returns."""
+    import pandas as pd
+
+    params = meta.get("params") or {}
+    experiment = meta["experiment"]
+    if experiment not in ("E1", "E2", "E3", "E4") or set(meta["agents"]) != {"A", "B"}:
+        return None
+    if not (isinstance(params.get("market"), dict) and "capacity" in params["market"]
+            and "horizon" in params and "fares" in params):
+        warn(f"{meta['config']} seed {meta['seed']}: collusion index unavailable "
+             "without logged market settings, horizon and fares.", stacklevel=2)
+        return None
+
+    from airline_rl_env.airline_env import Market
+    from .collusion import episode_collusion_indices, estimate_constant_fare_benchmarks
+
+    market, horizon, fares = params["market"], params["horizon"], params["fares"]
+    market_json = json.dumps(market, sort_keys=True)
+    key = (experiment, market_json, horizon, tuple(fares))
+    seed_start = 1_000_000
+    if key not in benchmarks:
+        seed_count = 1 if experiment == "E1" else benchmark_episodes
+        print(f"Estimating {experiment} constant-fare benchmarks for {market['capacity']} seats, "
+              f"{horizon} days and {seed_count} demand seed(s).", flush=True)
+        benchmarks[key] = estimate_constant_fare_benchmarks(
+            experiment, range(seed_start, seed_start + seed_count), Market(**market), horizon=horizon, fares=fares)
+    benchmark = benchmarks[key]
+    revenues = [[r["returns"]["A"], r["returns"]["B"]] for r in rows]
+    indices, gains = episode_collusion_indices(revenues, benchmark["nash_revenue"], benchmark["monopoly_revenue"])
+    labels = dict(experiment=experiment, config=meta["config"], seed=meta["seed"], capacity=market["capacity"])
+    curve = pd.DataFrame(dict(**labels, episode=[r["episode"] for r in rows],
+                              gain_A=gains[:, 0], gain_B=gains[:, 1], collusion_index=indices))
+    reference = dict(**labels, horizon=horizon, fares=json.dumps(fares), market=market_json,
+                     benchmark_seed_start=seed_start, benchmark_episodes=benchmark["benchmark_episodes"],
+                     nash_fare=benchmark["nash_fare"], monopoly_fare=benchmark["monopoly_fare"],
+                     nash_revenue=benchmark["nash_revenue"][0], monopoly_revenue=benchmark["monopoly_revenue"][0],
+                     nash_regret=benchmark["nash_regret"],
+                     status="coincident benchmarks" if curve.collusion_index.isna().all() else "ok")
+    return curve, reference
+
+
+def report(folders, output, *, window=None, tail=1000, trend=2000, plots=True, benchmark_episodes=100):
     """Compare one experiment at a time. Writes CSVs and optional PNGs to a new folder."""
     import pandas as pd
+    benchmark_episodes = _int(benchmark_episodes, 1)
     if window is None:
         folders = list(folders)
         # Read at most 200 records per run to choose one comparable window for all curves.
@@ -320,6 +363,7 @@ def report(folders, output, *, window=None, tail=1000, trend=2000, plots=True):
     else:
         window = _int(window, 2)
     summaries, curves, evaluation = [], [], []
+    benchmarks, collusion_curves, references = {}, [], []
     seen, experiments = set(), set()
     roles = None
     for path in folders:
@@ -336,6 +380,11 @@ def report(folders, output, *, window=None, tail=1000, trend=2000, plots=True):
         rows = list(records(path))
         if not rows:
             raise ValueError(f"No episodes in {path}")
+        collusion = _collusion_curve(meta, rows, benchmarks, benchmark_episodes)
+        if collusion is not None:
+            curve, reference = collusion
+            collusion_curves.append(curve)
+            references.append(reference)
         if plots and len(rows) < window:
             warn(f"{path}: only {len(rows)} completed episode(s) for a {window}-episode window. "
                  "This run has no full window for rolling mean or sample SD.", stacklevel=2)
@@ -366,6 +415,10 @@ def report(folders, output, *, window=None, tail=1000, trend=2000, plots=True):
     c = pd.concat(curves, ignore_index=True)
     write(s, "training_by_seed")
     write(c, "learning_curves")
+    joint = pd.concat(collusion_curves, ignore_index=True) if collusion_curves else pd.DataFrame()
+    if not joint.empty:
+        write(joint, "collusion_index")
+        write(pd.DataFrame(references), "collusion_benchmarks")
     base = ["experiment","config","agent"]
     write(_aggregate(s, base+["episodes"], ["last_mean","last_cv_pct","normalized_auc",
                                             "slope_per_100","max_drawdown"]), "training_summary")
@@ -379,11 +432,11 @@ def report(folders, output, *, window=None, tail=1000, trend=2000, plots=True):
         write(v, "evaluation_by_seed")
         write(_aggregate(v, evkeys, ["score"]), "evaluation_summary")
     if plots:
-        _plots(dest, c, s, v, window, tail)
+        _plots(dest, c, s, v, window, tail, joint)
     return s, v
 
 
-def _plots(dest, c, s, v, window, tail):
+def _plots(dest, c, s, v, window, tail, joint):
     from matplotlib.figure import Figure
     import re
     def fig_ax():
@@ -431,6 +484,27 @@ def _plots(dest, c, s, v, window, tail):
             legend_title = "Shading shows ±1 episode SD" if col == "cumulative_mean" and ax.collections else None
             save(fig, ax, name+"_"+col, label+"  •  "+title, "Training episode", "Revenue ($)",
                  legend_title=legend_title)
+
+    if not joint.empty:
+        fig, ax = fig_ax()
+        defined = joint.collusion_index.notna().any()
+        for (config, seed, capacity), data in joint.groupby(["config", "seed", "capacity"]):
+            label = f"{config} (seed {seed}, {capacity} seats)"
+            if data.collusion_index.notna().any():
+                ax.plot(data.episode, data.collusion_index, lw=1.2, label=label,
+                        marker="o" if len(data) == 1 else None)
+            elif defined:
+                ax.plot([], [], linestyle="none", label=f"{label} — coincident benchmarks")
+        if defined:
+            ax.axhline(0, color="0.35", linestyle=":", label="Competitive (0)")
+            ax.axhline(1, color="0.35", linestyle="--", label="Joint-profit maximum (1)")
+        else:
+            ax.set_xlim(0.5, joint.episode.max() + 0.5)
+            ax.set_yticks([])
+            ax.text(0.5, 0.5, "Index undefined because competitive and joint-profit benchmarks coincide",
+                    transform=ax.transAxes, ha="center", va="center")
+        save(fig, ax, "collusion_index", f"{joint.experiment.iat[0]}  /  Constant-fare collusion index",
+             "Training episode", "Collusion index (episode totals)", legend=defined)
 
     agents = c[c.agent != "mean"]
     for i, (config, data) in enumerate(agents.groupby("config"), start=1):
