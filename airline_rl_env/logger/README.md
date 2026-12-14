@@ -8,7 +8,11 @@ Use one `ExperimentLogger` per experiment, configuration and independent trainin
 
 Each completed market episode contributes one row with A and B revenue in dollars, episode length, and load factors. PPO logs mean loss per rollout for each learner with valid samples. DQN logs TD loss when a gradient update occurs. The final checkpoint in each run contains the learned policy or policies. The trainers also export the models to their usual checkpoint paths.
 
+To evaluate a saved checkpoint and inspect its daily actions, fares, and revenue, see [Run inference with `eval.py`](#run-inference-with-evalpy).
+
 Both PPO trainers log one result per market seed from their existing greedy evaluation (50 seeds starting at 10000 by default). To compare runs, pass their printed paths to `report()` as shown in section 6.
+
+DQN logs the final pair's greedy self-play under `self_play_greedy` in `evaluation.jsonl`. Set `--eval-seeds` to choose the number of validation episodes (default 100). The seed range starts at 2,000,000 or immediately after the last training seed, whichever is greater. Use `--eval-seeds 1` for deterministic E1. The report gives each airline's mean revenue and sample SD in `evaluation_by_seed.csv`. The separate `--benchmark-episodes` option controls the constant-fare reference estimates.
 
 
 ## 1. Import existing history
@@ -148,7 +152,7 @@ Use either validate_airlines or this generic call for the same benchmark. Evalua
 From the project root, run these commands to generate reports for the training logs in `output/runs/`.
 
 ```sh
-python -m pip install -r airline_rl_env/logger/requirements.txt
+python -m pip install -r airline_rl_env/requirements.txt
 python -m airline_rl_env.logger.generate_reports
 ```
 
@@ -174,3 +178,52 @@ Use one experiment, identical role order and training budget, and a unique confi
 - This episode-total calculation equals the paper's average of daily normalized gains when the daily benchmark revenue gap is constant throughout the episode. It is an approximation when that gap varies. [Paper, Definition 3.2](https://www.ifaamas.org/Proceedings/aamas2025/pdfs/p803.pdf#page=3)
 - training_summary.csv groups independent runs by configuration, role and budget. evaluation_episodes.csv retains raw outcomes. evaluation_by_seed.csv averages validation or test episodes within each training run. evaluation_summary.csv aggregates these run means with equal weight, separating split, opponent, action mode and checkpoint. Benchmark names must encode opponent and action mode. Validation curves omit test data.
 - Summary intervals are descriptive percentile bootstraps of 3,000 resamples of independent training seeds, emitted for at least three runs. With few seeds inspect raw points too. Repeated demand draws do not substitute for retraining. Compare matched budgets, seeds, market settings and evaluation modes. A stable reward does not establish game-theoretic convergence.
+
+## 7. Plot inference trajectories
+
+### Run inference with `eval.py`
+
+From the project root, pass the checkpoint for airline A first and the opponent for airline B second. The runner detects PPO and DQN checkpoints and selects actions greedily. Find the trainer's `.pt` files under `output/runs/<training-run>/checkpoints/ep_<episode>/`. To replay a trained self-play pair, pass `agent_a.pt` and `agent_b.pt` from the same checkpoint directory.
+
+This example evaluates DQN as A against PPO as B in a 200-seat E3 market. Replace the two paths with your checkpoint files.
+
+```sh
+python -m airline_rl_env.logger.eval "path/to/dqn/agent_a.pt" "path/to/ppo/agent_b.pt" --experiment E3 --capacity 200 --horizon 30 --seed-offset 3000000 --seeds 100 --num-envs 8
+```
+
+This plays 100 episodes with demand seeds 3,000,000 through 3,000,099, running up to eight environments concurrently with the same frozen policies. Use the same seed range and market settings to compare matchups. The CLI defaults to E3, 100 seats per airline, 30 days, 100 seeds starting at 3,000,000, and four concurrent environments.
+
+To evaluate A against an airline that always posts $250, use `fixed:250` as B. Omitting B uses A's checkpoint for both airlines.
+
+```sh
+python -m airline_rl_env.logger.eval "path/to/agent_a.pt" fixed:250 --experiment E3 --capacity 200
+```
+
+The runner prints its new directory under `output/inference/`, for example `E3_A-dqn_B-ppo_capacity-200_<timestamp>`. Use `--config-name NAME` to label the matchup in reports or `--output-dir PATH` to choose an exact new run directory.
+
+| Inference log | What to inspect |
+|---|---|
+| `meta.json` | Checkpoint paths by role, market settings, fare grid, and the full list of demand seeds in `params.eval_seeds`. |
+| `steps.jsonl` | One market day per row. `rewards` holds A and B's daily dollar revenue. `details` contains observations, action indices, posted fares, sales, remaining seats, cumulative revenue, and next observations. Actions and fares are null after sellout. |
+| `episodes.jsonl` | Total revenue for each airline, episode length, demand seed, and final load factors. |
+| `evaluation.jsonl` | One validation result per demand seed for the frozen matchup. Match `eval_seed` here to `details.env_seed` in the step log. |
+
+### Generate plots
+
+Pass the directory printed by `eval.py` to the reporting command. Use `--log-dir output/inference` to report all runs there.
+
+```sh
+python -m airline_rl_env.logger.generate_reports --runs "output/inference/YOUR_RUN_FOLDER"
+```
+
+Look under `output/reports/<batch>/inference/<run-folder>/`. The report reads the step log and works with both timestamp-only and configuration-based run names. Each plot follows each airline within each seed, using the environment's own day counter starting at 1.
+
+| File | Quantity at each timestep |
+|---|---|
+| `actions_vs_timestep.png` | Executed fare index. The line ends after the airline's last posted fare. |
+| `revenue_vs_timestep.png` | Dollars earned by that airline on that day. |
+| `inventory_vs_timestep.png` | Seats remaining after that day's sales. |
+
+Color identifies the environment seed and line style identifies the airline. Larger runs use a seed color scale and retain every trajectory. `inference_trajectories.csv` contains each plotted value, including blank actions after sellout. Use `--no-plots` for the CSV alone.
+
+The report also overlays airlines A and B in `mean_action_vs_timestep.png`, `mean_inventory_vs_timestep.png`, and `mean_revenue_vs_timestep.png`. Each line is the airline's mean across environment seeds at that timestep. Its shaded band spans ±1 sample standard deviation. A single observation contributes to the mean, and shading requires at least two. The action chart includes only seeds where that airline posted a fare. Daily revenue and inventory include recorded zeros after an airline sells out. Each seed contributes through its last recorded timestep.
