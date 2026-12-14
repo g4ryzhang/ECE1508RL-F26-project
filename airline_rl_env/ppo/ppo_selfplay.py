@@ -147,6 +147,9 @@ def parse_args():
                          "agent's active days), for a collusion-index-over-training analysis")
     p.add_argument("--checkpoint-a", default=None)
     p.add_argument("--checkpoint-b", default=None)
+    p.add_argument("--save-every-pct", type=float, default=10.0,
+                    help="save an intermediate checkpoint every this many percent of total "
+                         "updates (in addition to the final one); set 0 to disable")
     return p.parse_args()
 
 
@@ -219,6 +222,23 @@ def main():
     agent_b = ActorCritic().to(device)  # sequential draws from the same RNG stream, so already != agent_a
     optimizer_a = optim.Adam(agent_a.parameters(), lr=args.learning_rate, eps=1e-5)
     optimizer_b = optim.Adam(agent_b.parameters(), lr=args.learning_rate, eps=1e-5)
+
+    # Independent per-agent randomness for action sampling and minibatch shuffling.
+    # Without this, both agents draw from the SAME ambient global generator
+    # (torch's default for Categorical.sample(), numpy's global for
+    # np.random.shuffle), with agent A's draw always happening before agent
+    # B's at every single step and update of the entire run. Controlled
+    # testing (fare_wars/asymmetry_investigation.py, fare_wars/asymmetry_fix_v2.py)
+    # confirmed this shared, fixed-order consumption -- not observation
+    # mirroring, reward wiring, or network initialization order -- was the
+    # cause of a persistent A>B revenue advantage across seeds (5/5 seeds
+    # before this fix; 3/5 vs 2/5, consistent with ordinary seed variance,
+    # after it).
+    sub_seeds = np.random.default_rng(args.seed).integers(0, 2**31 - 1, size=4)
+    gen_a = torch.Generator().manual_seed(int(sub_seeds[0]))
+    gen_b = torch.Generator().manual_seed(int(sub_seeds[1]))
+    shuffle_rng_a = np.random.default_rng(int(sub_seeds[2]))
+    shuffle_rng_b = np.random.default_rng(int(sub_seeds[3]))
     logger = create_experiment_logger(
         env.envs[0], "ppo_selfplay", args.seed, dict(vars(args), gamma=GAMMA),
         [agent_a, agent_b], log_dir=args.log_dir, config_name=args.config_name,
@@ -226,6 +246,28 @@ def main():
 
     batch_size = args.num_envs * args.num_steps
     num_updates = max(1, args.total_timesteps // batch_size)
+
+    ckpt_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checkpoints")
+    os.makedirs(ckpt_dir, exist_ok=True)
+    path_a = args.checkpoint_a or os.path.join(ckpt_dir, f"ppo_selfplay_{args.experiment}_A.pt")
+    path_b = args.checkpoint_b or os.path.join(ckpt_dir, f"ppo_selfplay_{args.experiment}_B.pt")
+
+    def _save_pair(agent_a_, agent_b_, path_a_, path_b_):
+        for path, agent in ((path_a_, agent_a_), (path_b_, agent_b_)):
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            torch.save({"kind": "ppo", "state_dict": agent.state_dict(), "args": vars(args)}, path)
+
+    def _pct_path(path, pct):
+        root, ext = os.path.splitext(path)
+        return f"{root}_pct{pct:03d}{ext}"
+
+    # Updates (not episodes) at which to save an intermediate checkpoint -- every
+    # save_every_pct percent of total training, matching RUN_PLAN.md's "checkpoint
+    # at every 10% of training" (DQN's --save-every already does the equivalent).
+    checkpoint_updates = set()
+    if args.save_every_pct > 0:
+        step = max(1, round(num_updates * args.save_every_pct / 100))
+        checkpoint_updates = set(range(step, num_updates, step))
 
     buf_a = RolloutBuffer(args.num_steps, args.num_envs)
     buf_b = RolloutBuffer(args.num_steps, args.num_envs)
@@ -253,8 +295,8 @@ def main():
             buf_b.valid[step] = ~buf_b.prev_inactive
 
             with torch.no_grad():
-                action_a, logprob_a, _, value_a = agent_a.get_action_and_value(obs_a)
-                action_b, logprob_b, _, value_b = agent_b.get_action_and_value(obs_b)
+                action_a, logprob_a, _, value_a = agent_a.get_action_and_value(obs_a, generator=gen_a)
+                action_b, logprob_b, _, value_b = agent_b.get_action_and_value(obs_b, generator=gen_b)
             buf_a.actions[step], buf_a.logprobs[step], buf_a.values[step] = (
                 action_a.numpy(), logprob_a.numpy(), value_a.numpy())
             buf_b.actions[step], buf_b.logprobs[step], buf_b.values[step] = (
@@ -315,8 +357,10 @@ def main():
         # Each flatten_valid(...) call returns (obs, actions, logprobs, values, advantages,
         # returns) for exactly this agent's kept (non-skipped) transitions -- unpacked
         # straight into ppo_update's matching positional args.
-        loss_a = ppo_update(agent_a, optimizer_a, *buf_a.flatten_valid(adv_a, ret_a), ent_coef, args, device)
-        loss_b = ppo_update(agent_b, optimizer_b, *buf_b.flatten_valid(adv_b, ret_b), ent_coef, args, device)
+        loss_a = ppo_update(agent_a, optimizer_a, *buf_a.flatten_valid(adv_a, ret_a), ent_coef, args, device,
+                           rng=shuffle_rng_a)
+        loss_b = ppo_update(agent_b, optimizer_b, *buf_b.flatten_valid(adv_b, ret_b), ent_coef, args, device,
+                           rng=shuffle_rng_b)
 
         for role, loss, buf, optimizer in (("A", loss_a, buf_a, optimizer_a),
                                            ("B", loss_b, buf_b, optimizer_b)):
@@ -336,6 +380,10 @@ def main():
                   f"ent_coef={ent_coef:.5f} | sps={global_step / max(elapsed, 1e-6):.0f}")
             recent_revenue = []
 
+        if update in checkpoint_updates:
+            pct = round(100 * update / num_updates)
+            _save_pair(agent_a, agent_b, _pct_path(path_a, pct), _pct_path(path_b, pct))
+
     env.close()
 
     stats = evaluate(agent_a, agent_b, args, device, args.eval_seeds, logger=logger)
@@ -344,10 +392,6 @@ def main():
           f"| load A={stats['load_a']:.2f} B={stats['load_b']:.2f} "
           f"| mean |fare gap|={stats['mean_abs_gap']:.1f}")
 
-    ckpt_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checkpoints")
-    os.makedirs(ckpt_dir, exist_ok=True)
-    path_a = args.checkpoint_a or os.path.join(ckpt_dir, f"ppo_selfplay_{args.experiment}_A.pt")
-    path_b = args.checkpoint_b or os.path.join(ckpt_dir, f"ppo_selfplay_{args.experiment}_B.pt")
     def save(folder):
         for filename, agent in (("agent_a.pt", agent_a), ("agent_b.pt", agent_b)):
             torch.save({"kind": "ppo", "state_dict": agent.state_dict(), "args": vars(args)},
