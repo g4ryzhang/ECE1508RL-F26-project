@@ -45,27 +45,36 @@ def policy_undercut_rival(default_idx):
 
 
 def play_policy_pair(experiment, capacity, policy_a, policy_b, episodes, seed_start=0):
+    """`last_a`/`last_b` (the rival-reacting policies' view of "the rival's
+    posted fare") and the mean-fare accumulators only update on days an
+    airline was actually active -- once sold out, its policy is never called
+    (matches evaluate.py's evaluate_pair convention) and its last real fare
+    stays frozen rather than being overwritten by a meaningless action."""
     env = AirlineEnv(experiment, Market(capacity=capacity))
     revs_a, revs_b, fares_a, fares_b = [], [], [], []
     for e in range(episodes):
-        env.reset(seed=seed_start + e)
+        obs, info = env.reset(seed=seed_start + e)
         last_a = last_b = None
         day = 0
         day_fares_a, day_fares_b = [], []
         while True:
-            a = policy_a(day, last_a, last_b)
-            b = policy_b(day, last_b, last_a)
+            active_a, active_b = info["active"]
+            a = policy_a(day, last_a, last_b) if active_a else 0
+            b = policy_b(day, last_b, last_a) if active_b else 0
             obs, rewards, terminated, truncated, info = env.step(a, b)
-            day_fares_a.append(a)
-            day_fares_b.append(b)
-            last_a, last_b = a, b
+            if active_a:
+                day_fares_a.append(a)
+                last_a = a
+            if active_b:
+                day_fares_b.append(b)
+                last_b = b
             day += 1
             if terminated or truncated:
                 break
         revs_a.append(info["revenue"][0])
         revs_b.append(info["revenue"][1])
-        fares_a.append(float(np.mean([FARES[i] for i in day_fares_a])))
-        fares_b.append(float(np.mean([FARES[i] for i in day_fares_b])))
+        fares_a.append(float(np.mean([FARES[i] for i in day_fares_a])) if day_fares_a else float("nan"))
+        fares_b.append(float(np.mean([FARES[i] for i in day_fares_b])) if day_fares_b else float("nan"))
     env.close()
     return dict(
         revenue_a_mean=float(np.mean(revs_a)), revenue_b_mean=float(np.mean(revs_b)),
@@ -83,6 +92,9 @@ def main():
     p.add_argument("--episodes", type=int, default=None, help="default: 1 for E1, 500 for E2/E3")
     args = p.parse_args()
     episodes = args.episodes or (1 if args.experiment == "E1" else 500)
+
+    global RESULTS
+    RESULTS = ROOT / "output" / "collusion_analysis" / f"results_cap{args.capacity}"
 
     bench_path = RESULTS / "benchmarks.json"
     bench = json.loads(bench_path.read_text())[args.experiment]

@@ -52,7 +52,7 @@ Common flags (same names on both scripts) — **defaults match the reference pap
 | `--gae-lambda`, `--clip-coef`, `--vf-coef`, `--max-grad-norm` | `0.95`, `0.2`, `0.5`, `0.5` | |
 | `--seed` | `1` | training seed |
 | `--eval-seeds` | `50` | held-out seeds for the final evaluation |
-| `--capacity` | `100` | per-airline inventory for the whole episode (`Market.capacity`) — for a hyperparameter sweep over inventory size |
+| `--capacity` | `200` | per-airline inventory for the whole episode (`Market.capacity`); capacity=100 is a degenerate Nash==monopoly regime for E1, see `logger/collusion.py` — for a hyperparameter sweep over inventory size |
 | `--horizon` | `30` | episode length in days; overrides `AirlineEnv.horizon` on the constructed instances (`airline_env.py` itself is unchanged). Set `--num-steps` to match so one episode is exactly one update, and scale `--total-timesteps` if you want the same *number of episodes* of training (e.g. `--horizon 60 --num-steps 60 --total-timesteps 60000`) |
 | `--checkpoint` (fixed) / `--checkpoint-a`, `--checkpoint-b` (selfplay) | `checkpoints/...` | where to save |
 

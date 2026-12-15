@@ -52,12 +52,13 @@ def main():
     p.add_argument("--experiment", required=True, choices=["E1", "E2", "E3"])
     p.add_argument("--capacity", type=int, default=200)
     p.add_argument("--episodes", type=int, default=None, help="default: 1 for E1, 200 otherwise")
-    p.add_argument("--results-dir", default=None, help="default: results/ (or results_cap140/ for --capacity 140)")
+    p.add_argument("--results-dir", default=None,
+                    help="default: output/collusion_analysis/results_cap<capacity>")
     args = p.parse_args()
     episodes = args.episodes or (1 if args.experiment == "E1" else 200)
     root = ROOT / "airline_rl_env"
     results_dir = Path(args.results_dir) if args.results_dir else (
-        RESULTS if args.capacity == 200 else ROOT / f"results_cap{args.capacity}")
+        ROOT / "output" / "collusion_analysis" / f"results_cap{args.capacity}")
 
     ppo_cks = ppo_checkpoints(root, args.experiment, args.capacity)
     dqn_cks = dqn_checkpoints(root, args.experiment, args.capacity)

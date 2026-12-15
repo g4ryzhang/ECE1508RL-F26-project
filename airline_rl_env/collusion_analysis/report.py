@@ -55,6 +55,9 @@ def main():
     p.add_argument("--n-seeds", type=int, default=3)
     args = p.parse_args()
 
+    global RESULTS
+    RESULTS = ROOT / "output" / "collusion_analysis" / f"results_cap{args.capacity}"
+
     bench = json.loads((RESULTS / "benchmarks.json").read_text())
     summary = pd.read_csv(RESULTS / "summary.csv") if (RESULTS / "summary.csv").exists() else pd.DataFrame()
 

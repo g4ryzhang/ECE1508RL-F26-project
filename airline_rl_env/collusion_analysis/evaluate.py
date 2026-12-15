@@ -203,6 +203,9 @@ def main():
     p.add_argument("--training-run-folder", default=None)
     args = p.parse_args()
 
+    global RESULTS
+    RESULTS = ROOT / "output" / "collusion_analysis" / f"results_cap{args.capacity}"
+
     bench = json.loads((RESULTS / "benchmarks.json").read_text())[args.experiment]
     episodes = args.episodes or (1 if args.experiment == "E1" else 200)
 

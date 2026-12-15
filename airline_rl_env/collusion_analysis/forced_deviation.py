@@ -80,16 +80,20 @@ def main():
     p.add_argument("--capacity", type=int, default=200)
     args = p.parse_args()
 
+    global RESULTS
+    RESULTS = ROOT / "output" / "collusion_analysis" / f"results_cap{args.capacity}"
+
     bench = json.loads((RESULTS / "benchmarks.json").read_text())["E1"]
     nash_action = bench["nash_main"]["action_a"]
 
     root = ROOT / "airline_rl_env"
+    ckpt_dir = "fare_wars" if args.capacity == 200 else f"fare_wars_cap{args.capacity}"
     if args.algorithm == "ppo":
-        ckpt_a = root / "ppo/checkpoints/fare_wars" / f"E1_seed{args.seed}_A.pt"
-        ckpt_b = root / "ppo/checkpoints/fare_wars" / f"E1_seed{args.seed}_B.pt"
+        ckpt_a = root / "ppo/checkpoints" / ckpt_dir / f"E1_seed{args.seed}_A.pt"
+        ckpt_b = root / "ppo/checkpoints" / ckpt_dir / f"E1_seed{args.seed}_B.pt"
     else:
-        ckpt_a = root / "DQN/checkpoints/fare_wars" / f"E1_seed{args.seed}" / "agent_a_final.pt"
-        ckpt_b = root / "DQN/checkpoints/fare_wars" / f"E1_seed{args.seed}" / "agent_b_final.pt"
+        ckpt_a = root / "DQN/checkpoints" / ckpt_dir / f"E1_seed{args.seed}" / "agent_a_final.pt"
+        ckpt_b = root / "DQN/checkpoints" / ckpt_dir / f"E1_seed{args.seed}" / "agent_b_final.pt"
 
     result = forced_deviation_study(ckpt_a, ckpt_b, args.capacity, nash_action)
     result["algorithm"] = args.algorithm

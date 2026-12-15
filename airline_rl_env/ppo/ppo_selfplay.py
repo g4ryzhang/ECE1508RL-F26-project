@@ -147,9 +147,11 @@ def parse_args():
                          "agent's active days), for a collusion-index-over-training analysis")
     p.add_argument("--checkpoint-a", default=None)
     p.add_argument("--checkpoint-b", default=None)
-    p.add_argument("--save-every-pct", type=float, default=10.0,
+    p.add_argument("--save-every-pct", type=float, default=0.0,
                     help="save an intermediate checkpoint every this many percent of total "
-                         "updates (in addition to the final one); set 0 to disable")
+                         "updates (in addition to the final one); opt-in (default 0, disabled) "
+                         "since ppo/checkpoints/ now tracks final checkpoints directly and "
+                         "intermediate snapshots aren't load-bearing for any analysis script")
     return p.parse_args()
 
 
@@ -261,8 +263,8 @@ def main():
         return f"{root}_pct{pct:03d}{ext}"
 
     # Updates (not episodes) at which to save an intermediate checkpoint -- every
-    # save_every_pct percent of total training, matching RUN_PLAN.md's "checkpoint
-    # at every 10% of training" (DQN's --save-every already does the equivalent).
+    # save_every_pct percent of total training (DQN's --save-every already does
+    # the equivalent). Opt-in: see --save-every-pct's default above.
     checkpoint_updates = set()
     if args.save_every_pct > 0:
         step = max(1, round(num_updates * args.save_every_pct / 100))

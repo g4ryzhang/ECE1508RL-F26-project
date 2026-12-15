@@ -113,6 +113,10 @@ def main():
     p.add_argument("--algorithm", required=True)
     p.add_argument("--seed", type=int, required=True)
     args = p.parse_args()
+
+    global RESULTS
+    RESULTS = ROOT / "output" / "collusion_analysis" / f"results_cap{args.capacity}"
+
     out = business_seat_share(args.checkpoint_a, args.checkpoint_b, args.capacity)
     print(json.dumps(out, indent=2))
 

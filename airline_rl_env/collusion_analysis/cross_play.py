@@ -44,12 +44,13 @@ def play(checkpoint_a, checkpoint_b, experiment, capacity, episodes, seed_start=
     return float(np.mean(rev_a)), float(np.mean(rev_b))
 
 
-def checkpoint_paths(root, experiment, algorithm, seed):
+def checkpoint_paths(root, experiment, algorithm, seed, capacity=200):
+    ckpt_dir = "fare_wars" if capacity == 200 else f"fare_wars_cap{capacity}"
     if algorithm == "ppo":
-        return (root / "ppo/checkpoints/fare_wars" / f"{experiment}_seed{seed}_A.pt",
-                root / "ppo/checkpoints/fare_wars" / f"{experiment}_seed{seed}_B.pt")
-    return (root / "DQN/checkpoints/fare_wars" / f"{experiment}_seed{seed}" / "agent_a_final.pt",
-            root / "DQN/checkpoints/fare_wars" / f"{experiment}_seed{seed}" / "agent_b_final.pt")
+        return (root / "ppo/checkpoints" / ckpt_dir / f"{experiment}_seed{seed}_A.pt",
+                root / "ppo/checkpoints" / ckpt_dir / f"{experiment}_seed{seed}_B.pt")
+    return (root / "DQN/checkpoints" / ckpt_dir / f"{experiment}_seed{seed}" / "agent_a_final.pt",
+            root / "DQN/checkpoints" / ckpt_dir / f"{experiment}_seed{seed}" / "agent_b_final.pt")
 
 
 def main():
@@ -62,13 +63,16 @@ def main():
     episodes = args.episodes or (1 if args.experiment == "E1" else 50)
     root = ROOT / "airline_rl_env"
 
+    global RESULTS
+    RESULTS = ROOT / "output" / "collusion_analysis" / f"results_cap{args.capacity}"
+
     rows = []
     for algo in ("ppo", "dqn"):
         for i, j in product(args.seeds, repeat=2):
             if i == j:
                 continue
-            ckpt_a, _ = checkpoint_paths(root, args.experiment, algo, i)
-            _, ckpt_b = checkpoint_paths(root, args.experiment, algo, j)
+            ckpt_a, _ = checkpoint_paths(root, args.experiment, algo, i, args.capacity)
+            _, ckpt_b = checkpoint_paths(root, args.experiment, algo, j, args.capacity)
             if not (ckpt_a.exists() and ckpt_b.exists()):
                 continue
             ra, rb = play(ckpt_a, ckpt_b, args.experiment, args.capacity, episodes)
@@ -76,8 +80,8 @@ def main():
                              algorithm_b=algo, seed_a=i, seed_b=j, revenue_a=ra, revenue_b=rb))
 
     for i, j in product(args.seeds, repeat=2):
-        ckpt_a, _ = checkpoint_paths(root, args.experiment, "ppo", i)
-        _, ckpt_b = checkpoint_paths(root, args.experiment, "dqn", j)
+        ckpt_a, _ = checkpoint_paths(root, args.experiment, "ppo", i, args.capacity)
+        _, ckpt_b = checkpoint_paths(root, args.experiment, "dqn", j, args.capacity)
         if not (ckpt_a.exists() and ckpt_b.exists()):
             continue
         ra, rb = play(ckpt_a, ckpt_b, args.experiment, args.capacity, episodes)
@@ -86,8 +90,8 @@ def main():
 
     # Reverse ordering: DQN as airline A, PPO as airline B.
     for i, j in product(args.seeds, repeat=2):
-        ckpt_a, _ = checkpoint_paths(root, args.experiment, "dqn", i)
-        _, ckpt_b = checkpoint_paths(root, args.experiment, "ppo", j)
+        ckpt_a, _ = checkpoint_paths(root, args.experiment, "dqn", i, args.capacity)
+        _, ckpt_b = checkpoint_paths(root, args.experiment, "ppo", j, args.capacity)
         if not (ckpt_a.exists() and ckpt_b.exists()):
             continue
         ra, rb = play(ckpt_a, ckpt_b, args.experiment, args.capacity, episodes)

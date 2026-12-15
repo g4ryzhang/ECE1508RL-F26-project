@@ -196,6 +196,9 @@ def main():
     p.add_argument("--no-refine", action="store_true")
     args = p.parse_args()
 
+    global RESULTS
+    RESULTS = ROOT / "output" / "collusion_analysis" / f"results_cap{args.capacity}"
+
     coarse = args.coarse_episodes
     if coarse is None:
         coarse = 1 if args.experiment == "E1" else 50
