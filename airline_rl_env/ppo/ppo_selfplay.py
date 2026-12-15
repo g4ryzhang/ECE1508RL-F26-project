@@ -228,8 +228,7 @@ def main():
     # (torch's default for Categorical.sample(), numpy's global for
     # np.random.shuffle), with agent A's draw always happening before agent
     # B's at every single step and update of the entire run. Controlled
-    # testing (fare_wars/asymmetry_investigation.py, fare_wars/asymmetry_fix_v2.py)
-    # confirmed this shared, fixed-order consumption -- not observation
+    # testing confirmed this shared, fixed-order consumption -- not observation
     # mirroring, reward wiring, or network initialization order -- was the
     # cause of a persistent A>B revenue advantage across seeds (5/5 seeds
     # before this fix; 3/5 vs 2/5, consistent with ordinary seed variance,

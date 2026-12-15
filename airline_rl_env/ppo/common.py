@@ -61,7 +61,7 @@ class ActorCritic(nn.Module):
         both agents' action sampling otherwise draws from the SAME ambient
         default generator in a fixed per-step call order (agent A always
         before agent B) for the entire run -- confirmed by controlled testing
-        (fare_wars/asymmetry_investigation.py) to produce a persistent,
+        to produce a persistent,
         seed-independent revenue advantage for whichever agent is sampled
         first, unrelated to network initialization order or environment
         symmetry. Passing each agent its own generator removes this.
