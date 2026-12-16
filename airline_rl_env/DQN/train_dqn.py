@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import os
+from time import perf_counter
 import numpy as np
 
 # Add the project root so `airline_rl_env` is importable when this file is
@@ -15,6 +16,14 @@ from airline_rl_env.airline_env import AirlineEnv, Market
 from airline_rl_env.DQN.dqn_agent import DQNAgent
 from airline_rl_env.logger.airline_logging import add_logging_args, create_experiment_logger, save_final_models
 from airline_rl_env.logger.experiment_logger import summarize_actions
+
+
+EXPERIMENT_DQN_DEFAULTS = {
+    "E1": ((32, 32), 1e-4),
+    "E2": ((32, 32), 1e-3),
+    "E3": ((128, 128), 1e-2),
+    "E4": ((64, 64), 1e-3),
+}
 
 
 def _json_compatible(value):
@@ -28,10 +37,10 @@ def _json_compatible(value):
     return value
 
 
-def _constant_fare_revenue(experiment, action_a, action_b, seeds, market=None):
+def _constant_fare_revenue(experiment, action_a, action_b, seeds, market=None, *, horizon=None):
     """Mean episode revenue for a pair of constant-price policies."""
     market = Market() if market is None else market
-    env = AirlineEnv(experiment, market)
+    env = AirlineEnv(experiment, market, horizon=horizon)
     revenues = []
     for seed in seeds:
         _, info = env.reset(seed=seed)
@@ -44,7 +53,7 @@ def _constant_fare_revenue(experiment, action_a, action_b, seeds, market=None):
     return np.mean(revenues, axis=0)
 
 
-def estimate_constant_fare_benchmarks(experiment, seeds, market=None):
+def estimate_constant_fare_benchmarks(experiment, seeds, market=None, *, horizon=None):
     """Estimate the paper's competitive and monopoly reference profits.
 
     The paper obtains these references by solving its market model.  This
@@ -63,7 +72,7 @@ def estimate_constant_fare_benchmarks(experiment, seeds, market=None):
     for action_a in range(n_actions):
         for action_b in range(n_actions):
             payoff[action_a, action_b] = _constant_fare_revenue(
-                experiment, action_a, action_b, seeds, market)
+                experiment, action_a, action_b, seeds, market, horizon=horizon)
 
     diagonal = payoff[np.arange(n_actions), np.arange(n_actions)]
     joint_diagonal = diagonal.sum(axis=1)
@@ -108,7 +117,7 @@ def collusion_index(revenue, nash_revenue, monopoly_revenue, gamma=0.5):
     return float(index), gains.tolist()
 
 
-def run_greedy_episode(agents, experiment, seed, forced_actions=None, market=None):
+def run_greedy_episode(agents, experiment, seed, forced_actions=None, market=None, *, horizon=None):
     """Run one frozen greedy evaluation episode and return its trajectory.
 
     ``forced_actions`` maps one-based timesteps to ``(agent, action)``.  It is
@@ -116,7 +125,7 @@ def run_greedy_episode(agents, experiment, seed, forced_actions=None, market=Non
     """
     market = Market() if market is None else market
     forced_actions = forced_actions or {}
-    env = AirlineEnv(experiment, market)
+    env = AirlineEnv(experiment, market, horizon=horizon)
     obs, info = env.reset(seed=seed)
     trajectory = []
     while True:
@@ -142,29 +151,32 @@ def run_greedy_episode(agents, experiment, seed, forced_actions=None, market=Non
 
 
 def evaluation(agents, revenue_history, experiment, seed,
-               benchmark_episodes=100, market=None):
+               benchmark_episodes=100, market=None, *, horizon=AirlineEnv.horizon):
     """Reproduce the paper's DQN evaluation on this project's market."""
     market = Market() if market is None else market
     benchmark_seed_start = seed + 1_000_000
     benchmarks = estimate_constant_fare_benchmarks(
         experiment, range(benchmark_seed_start, benchmark_seed_start + benchmark_episodes),
-        market)
+        market, horizon=horizon)
     nash_revenue = benchmarks["nash_revenue"]
     monopoly_revenue = benchmarks["monopoly_revenue"]
     history_indices = [collusion_index(r, nash_revenue, monopoly_revenue)[0]
                        for r in revenue_history]
 
     eval_seed = seed + 2_000_000
-    baseline = run_greedy_episode(agents, experiment, eval_seed, market=market)
+    baseline = run_greedy_episode(agents, experiment, eval_seed, market=market, horizon=horizon)
     baseline_revenue = baseline[-1]["cumulative_revenue"]
     baseline_index, baseline_gains = collusion_index(
         baseline_revenue, nash_revenue, monopoly_revenue)
 
     deviation_runs = {}
     for timestep in (1, 9):
+        if timestep > horizon:
+            continue
         trajectory = run_greedy_episode(
             agents, experiment, eval_seed,
-            forced_actions={timestep: (0, benchmarks["nash_action"])}, market=market)
+            forced_actions={timestep: (0, benchmarks["nash_action"])}, market=market,
+            horizon=horizon)
         revenue = trajectory[-1]["cumulative_revenue"]
         index, gains = collusion_index(revenue, nash_revenue, monopoly_revenue)
         deviation_runs[str(timestep)] = {
@@ -188,9 +200,10 @@ def evaluation(agents, revenue_history, experiment, seed,
             "greedy": True,
             "evaluation_episodes_per_pair": 1,
             "evaluation_seed": eval_seed,
-            "forced_deviation_timesteps": [1, 9],
+            "forced_deviation_timesteps": [int(day) for day in deviation_runs],
             "collusion_gamma": 0.5,
             "capacity": market.capacity,
+            "horizon": horizon,
         },
         "benchmarks": benchmarks,
         "training_collusion_index": history_indices,
@@ -207,27 +220,50 @@ def evaluation(agents, revenue_history, experiment, seed,
 
 def train(experiment="E1", episodes=50_000, seed=0, report_every=500,
           save_every=5_000, checkpoint_dir="checkpoints", evaluate=True,
-          benchmark_episodes=100, capacity=100, log_dir=None, config_name=None, *, eval_seeds=100):
+          benchmark_episodes=100, capacity=100, hidden_sizes=None,
+          learning_rate=None, batch_size=64, gradient_clip=25.0,
+          log_dir=None, config_name=None, return_logger=False, *, eval_seeds=100,
+          horizon=AirlineEnv.horizon):
     """Train and return two agents plus their per-episode revenue history."""
     if evaluate and eval_seeds < 1:
         raise ValueError("eval_seeds must be at least 1")
+    default_hidden_sizes, default_learning_rate = EXPERIMENT_DQN_DEFAULTS[experiment]
+    hidden_sizes = default_hidden_sizes if hidden_sizes is None else tuple(hidden_sizes)
+    learning_rate = default_learning_rate if learning_rate is None else learning_rate
     market = Market(capacity=capacity)
-    env = AirlineEnv(experiment, market)
-    agents = [DQNAgent(env, episodes, seed=seed + 1),
-              DQNAgent(env, episodes, seed=seed + 2)]
+    env = AirlineEnv(experiment, market, horizon=horizon)
+    agents = [DQNAgent(env, episodes, lr=learning_rate, seed=seed + 1,
+                       hidden_sizes=hidden_sizes, batch_size=batch_size,
+                       gradient_clip=gradient_clip),
+              DQNAgent(env, episodes, lr=learning_rate, seed=seed + 2,
+                       hidden_sizes=hidden_sizes, batch_size=batch_size,
+                       gradient_clip=gradient_clip)]
     recent_revenue = deque(maxlen=max(1, report_every))
     revenue_history = np.zeros((episodes, 2), dtype=np.float64)
     action_history = np.full((episodes, 2), np.nan, dtype=np.float64)
     greedy_action_history = np.full((episodes, 2), np.nan, dtype=np.float64)
     checkpoint_dir = Path(checkpoint_dir)
-    params = dict(episodes=episodes, gamma=agents[0].gamma, learning_rate=agents[0].opt.param_groups[0]["lr"],
-                  replay_capacity=agents[0].buffer.size, reward_divisor=max(env.fares) * env.market.capacity)
+    params = dict(
+        episodes=episodes,
+        gamma=agents[0].gamma,
+        learning_rate=agents[0].opt.param_groups[0]["lr"],
+        replay_capacity=agents[0].buffer.size,
+        reward_divisor=max(env.fares) * env.market.capacity,
+        hidden_sizes=list(hidden_sizes),
+        batch_size=batch_size,
+        gradient_clip=gradient_clip,
+    )
     logger = create_experiment_logger(
         env, "dqn_selfplay", seed, params, [agent.q for agent in agents],
         log_dir=log_dir, config_name=config_name,
     )
 
+    def save(folder):
+        for name, agent in zip(("agent_a.pt", "agent_b.pt"), agents):
+            agent.save(folder / name, logger.n - 1)
+
     for episode in range(episodes):
+        episode_start = perf_counter()
         obs, info = env.reset(seed=seed + episode)
         learner_active = [True, True]
         episode_actions = [[], []]
@@ -261,13 +297,28 @@ def train(experiment="E1", episodes=50_000, seed=0, report_every=500,
             if terminated or truncated:
                 break
 
-        action_stats = summarize_actions(dict(zip(logger.agents, episode_actions)))
-        logger.episode(info["revenue"], length=info["day"], load_factor=info["load_factor"],
-                       env_seed=seed + episode, action_stats=action_stats)
+        update_metrics = []
         for role, agent in zip(logger.agents, agents):
             loss = agent.end_episode(episode)
             if loss is not None:
-                logger.update(role, td_loss=loss, epsilon=agent.epsilon(episode))
+                td_loss, gradient_norm, max_abs_q, max_abs_target = agent.diagnostics[-1]
+                update_metrics.append((role, dict(
+                    td_loss=td_loss,
+                    gradient_norm=gradient_norm,
+                    max_abs_q=max_abs_q,
+                    max_abs_target=max_abs_target,
+                    epsilon=agent.epsilon(episode),
+                    learning_rate=agent.opt.param_groups[0]["lr"],
+                )))
+
+        action_stats = summarize_actions(dict(zip(logger.agents, episode_actions)))
+        logger.episode(
+            info["revenue"], length=info["day"], seconds=perf_counter() - episode_start,
+            load_factor=info["load_factor"], env_seed=seed + episode,
+            action_stats=action_stats,
+        )
+        for role, metrics in update_metrics:
+            logger.update(role, **metrics)
 
         revenue_history[episode] = info["revenue"]
         for i in range(2):
@@ -279,26 +330,28 @@ def train(experiment="E1", episodes=50_000, seed=0, report_every=500,
             mean = np.mean(recent_revenue, axis=0)
             print(f"episode {episode + 1:>6}/{episodes} | "
                   f"epsilon {agents[0].epsilon(episode):.4f} | "
-                  f"mean revenue A/B {mean[0]:.2f}/{mean[1]:.2f}")
+                  f"mean revenue A/B {mean[0]:.2f}/{mean[1]:.2f}",
+                  flush=True)
 
-        if save_every and (episode + 1) % save_every == 0:
+        if save_every and logger.due(every=save_every, total=episodes) and logger.n < episodes:
+            logger.checkpoint(save)
             for i, agent in enumerate(agents):
                 agent.save(checkpoint_dir / f"agent_{'ab'[i]}_{episode + 1}.pt", episode)
-
-    def save(folder):
-        for name, agent in zip(("agent_a.pt", "agent_b.pt"), agents):
-            agent.save(folder / name, episodes - 1)
 
     save_final_models(logger, save, {"agent_a.pt": checkpoint_dir / "agent_a_final.pt",
                                      "agent_b.pt": checkpoint_dir / "agent_b_final.pt"})
     np.save(checkpoint_dir / "revenue_history.npy", revenue_history)
     np.save(checkpoint_dir / "action_history.npy", action_history)
     np.save(checkpoint_dir / "greedy_action_history.npy", greedy_action_history)
+    for i, agent in enumerate(agents):
+        diagnostics = np.asarray(agent.diagnostics, dtype=np.float64).reshape(-1, 4)
+        np.save(checkpoint_dir / f"diagnostics_agent_{'ab'[i]}.npy", diagnostics)
     env.close()
 
     if evaluate:
         results = evaluation(
-            agents, revenue_history, experiment, seed, benchmark_episodes, market)
+            agents, revenue_history, experiment, seed, benchmark_episodes, market,
+            horizon=horizon)
         (checkpoint_dir / "evaluation.json").write_text(
             json.dumps(_json_compatible(results), indent=2, allow_nan=False),
             encoding="utf-8")
@@ -312,18 +365,30 @@ def train(experiment="E1", episodes=50_000, seed=0, report_every=500,
             if validation_seed == results["protocol"]["evaluation_seed"]:
                 trajectory = baseline["trajectory"]
             else:
-                trajectory = run_greedy_episode(agents, experiment, validation_seed, market=market)
+                trajectory = run_greedy_episode(
+                    agents, experiment, validation_seed, market=market, horizon=horizon)
             final_day = trajectory[-1]
             logger.evaluation(
                 "self_play_greedy", validation_seed, final_day["cumulative_revenue"],
+                split="validation",
                 length=final_day["timestep"],
                 load_factor=[1 - seats / market.capacity for seats in final_day["remaining"]],
+            )
+        for timestep, deviation in results["forced_deviations"].items():
+            logger.evaluation(
+                f"self_play_greedy_forced_A_t{timestep}",
+                results["protocol"]["evaluation_seed"], deviation["revenue"],
+                split="validation", length=len(deviation["trajectory"]),
+                forced_action=deviation["forced_action"],
+                forced_fare=deviation["forced_fare"],
             )
         print("paper-style evaluation | "
               f"capacity {capacity} | Nash ${benchmark['nash_fare']} | "
               f"monopoly ${benchmark['monopoly_fare']} | "
               f"greedy revenue A/B {baseline['revenue'][0]:.2f}/{baseline['revenue'][1]:.2f} | "
               f"collusion index {baseline['collusion_index']:.3f}")
+    if return_logger:
+        return agents, revenue_history, logger
     return agents, revenue_history
 
 
@@ -340,15 +405,31 @@ def parse_args():
                         help="held-out episodes used to estimate Nash/monopoly profits")
     parser.add_argument("--eval-seeds", type=int, default=100,
                         help="demand seeds for logged validation of the final greedy DQN pair")
-    parser.add_argument("--capacity", type=int, default=100,
+    parser.add_argument("--capacity", type=int, default=300,
                         help="starting seats per airline")
+    parser.add_argument("--horizon", type=int, default=AirlineEnv.horizon,
+                        help="maximum days per episode")
+    parser.add_argument("--hidden-sizes", type=int, nargs="+",
+                        help="hidden layer widths (default: experiment-specific)")
+    parser.add_argument("--learning-rate", type=float,
+                        help="learning rate (default: experiment-specific)")
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--gradient-clip", type=float, default=25.0)
     parser.add_argument("--skip-evaluation", action="store_true",
-                        help="skip final policy validation and the paper-style evaluation")
-    return parser.parse_args()
+                        help="skip the paper-style greedy/deviation evaluation")
+    args = parser.parse_args()
+    default_hidden_sizes, default_learning_rate = EXPERIMENT_DQN_DEFAULTS[args.experiment]
+    if args.hidden_sizes is None:
+        args.hidden_sizes = default_hidden_sizes
+    if args.learning_rate is None:
+        args.learning_rate = default_learning_rate
+    return args
 
 
 if __name__ == "__main__":
     args = parse_args()
     train(args.experiment, args.episodes, args.seed, args.report_every,
           args.save_every, args.checkpoint_dir, not args.skip_evaluation,
-          args.benchmark_episodes, args.capacity, args.log_dir, args.config_name, eval_seeds=args.eval_seeds)
+          args.benchmark_episodes, args.capacity, args.hidden_sizes,
+          args.learning_rate, args.batch_size, args.gradient_clip,
+          args.log_dir, args.config_name, eval_seeds=args.eval_seeds, horizon=args.horizon)

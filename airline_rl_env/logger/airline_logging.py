@@ -2,6 +2,7 @@
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 from shutil import copyfile
 
 from .experiment_logger import ExperimentLogger, summarize_actions
@@ -26,9 +27,12 @@ def summarize_posted_actions(daily_prices, fares):
 
 def create_experiment_logger(game, trainer, seed, params, networks, *, log_dir=None, config_name=None):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    folder = Path(log_dir or DEFAULT_LOG_DIR) / f"{game.experiment}_{trainer}_seed{seed}_{stamp}"
+    config = config_name or trainer
+    config_slug = re.sub(r"[^a-zA-Z0-9_-]", "_", config)[:80]
+    folder = Path(log_dir or DEFAULT_LOG_DIR) / (
+        f"{game.experiment}_{config_slug}_seed{seed}_{stamp}")
     logger = ExperimentLogger(
-        folder, experiment=game.experiment, config=config_name or trainer, seed=seed,
+        folder, experiment=game.experiment, config=config, seed=seed,
         params=dict(params, trainer=trainer, market=asdict(game.market), horizon=game.horizon,
                     fares=game.fares, reward_units="dollars"),
         trainable_params=sum(p.numel() for net in networks for p in net.parameters() if p.requires_grad),

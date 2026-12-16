@@ -52,7 +52,15 @@ def _load_policy(spec, env):
     state_dim = env.observation_space[0].shape[0]
     if checkpoint["state_dim"] != state_dim or tuple(checkpoint["prices"]) != env.fares:
         raise ValueError(f"DQN checkpoint {spec} does not match the observation size or fare grid")
-    network = QNetwork(state_dim, len(env.fares))
+    checkpoint_capacity = checkpoint.get("capacity")
+    if checkpoint_capacity is not None and checkpoint_capacity != env.market.capacity:
+        raise ValueError(
+            f"DQN checkpoint {spec} was trained with capacity {checkpoint_capacity}, "
+            f"not {env.market.capacity}"
+        )
+    network = QNetwork(
+        state_dim, len(env.fares), hidden_sizes=checkpoint.get("hidden_sizes", (32, 32))
+    )
     network.load_state_dict(checkpoint["q"])
     network.eval()
 
@@ -64,8 +72,7 @@ def _load_policy(spec, env):
 
 @torch.inference_mode()
 def _play(seed, *, policies, experiment, market, horizon):
-    env = AirlineEnv(experiment, market)
-    env.horizon = horizon
+    env = AirlineEnv(experiment, market, horizon=horizon)
     steps = []
     try:
         obs, info = env.reset(seed=seed)
@@ -99,12 +106,9 @@ def run_inference(policy_a, policy_b=None, *, seeds, experiment="E3", market=Mar
     for name, value in (("num_envs", num_envs), ("horizon", horizon)):
         if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
             raise ValueError(f"{name} must be a positive integer")
-    if experiment in ("E3", "E4") and horizon > 10 * len(market.leisure_shares):
-        raise ValueError("The segmented market needs a leisure share for each 10-day phase")
-
     specs = [str(policy_a), str(policy_a if policy_b is None else policy_b)]
     specs = [s if s.startswith("fixed:") else str(Path(s).expanduser().resolve()) for s in specs]
-    template = AirlineEnv(experiment, market)
+    template = AirlineEnv(experiment, market, horizon=horizon)
     try:
         loaded = {spec: _load_policy(spec, template) for spec in dict.fromkeys(specs)}
     finally:

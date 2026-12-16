@@ -17,7 +17,7 @@ from .inference_report import report_inference
 
 
 def generate_reports(folders, output_dir, *, window=None, tail=1000, trend=2000, plots=True,
-                     benchmark_episodes=100):
+                     benchmark_episodes=100, plot_bin_size=1):
     """Write a fresh batch of reports under output_dir and return its path."""
     import pandas as pd
 
@@ -60,7 +60,8 @@ def generate_reports(folders, output_dir, *, window=None, tail=1000, trend=2000,
         for experiment, entries in sorted(groups.items()):
             dest = staging / experiment
             summary, _ = report([folder for folder, _, _ in entries], dest, window=window,
-                                tail=tail, trend=trend, plots=plots, benchmark_episodes=benchmark_episodes)
+                                tail=tail, trend=trend, plots=plots, benchmark_episodes=benchmark_episodes,
+                                plot_bin_size=plot_bin_size)
             print(f"{experiment} rolling window: {summary['rolling_window'].iat[0]} episodes")
             updates = []
             for folder, config, seed in entries:
@@ -87,6 +88,8 @@ def main():
     parser.add_argument("--tail", type=int, default=1000, help="final episodes used for summary statistics")
     parser.add_argument("--trend", type=int, default=2000, help="final episodes used to estimate revenue trend")
     parser.add_argument("--no-plots", action="store_true", help="write CSV files only")
+    parser.add_argument("--plot-bin-size", type=int, default=1,
+                        help="average this many consecutive episodes per training-chart point (default: 1)")
     parser.add_argument("--benchmark-episodes", type=int, default=100,
                         help="matched demand seeds per fare pair for collusion benchmarks (default: 100, one for E1)")
     args = parser.parse_args()
@@ -97,7 +100,8 @@ def main():
                 raise ValueError(f"Log directory does not exist: {args.log_dir}")
             folders = [meta.parent for meta in args.log_dir.glob("*/meta.json")]
         batch = generate_reports(folders, args.output_dir, window=args.window, tail=args.tail,
-                                 trend=args.trend, plots=not args.no_plots, benchmark_episodes=args.benchmark_episodes)
+                                 trend=args.trend, plots=not args.no_plots, benchmark_episodes=args.benchmark_episodes,
+                                 plot_bin_size=args.plot_bin_size)
     except ModuleNotFoundError as exc:
         parser.exit(1, f"Missing reporting dependency {exc.name!r}. Install airline_rl_env/logger/requirements.txt.\n")
     except (OSError, ValueError, KeyError) as exc:

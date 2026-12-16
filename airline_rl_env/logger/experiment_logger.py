@@ -351,10 +351,12 @@ def _collusion_curve(meta, rows, benchmarks, benchmark_episodes):
     return curve, reference
 
 
-def report(folders, output, *, window=None, tail=1000, trend=2000, plots=True, benchmark_episodes=100):
+def report(folders, output, *, window=None, tail=1000, trend=2000, plots=True, benchmark_episodes=100,
+           plot_bin_size=1):
     """Compare one experiment at a time. Writes CSVs and optional PNGs to a new folder."""
     import pandas as pd
     benchmark_episodes = _int(benchmark_episodes, 1)
+    plot_bin_size = _int(plot_bin_size, 1)
     if window is None:
         folders = list(folders)
         # Read at most 200 records per run to choose one comparable window for all curves.
@@ -364,12 +366,16 @@ def report(folders, output, *, window=None, tail=1000, trend=2000, plots=True, b
         window = _int(window, 2)
     summaries, curves, evaluation = [], [], []
     benchmarks, collusion_curves, references = {}, [], []
+    capacities_by_config = {}
     seen, experiments = set(), set()
     roles = None
     for path in folders:
         meta = json.loads((Path(path)/"meta.json").read_text(encoding="utf-8"))
         experiments.add(meta["experiment"])
         key = (meta["config"], meta["seed"])
+        market = (meta.get("params") or {}).get("market")
+        capacity = market.get("capacity") if isinstance(market, dict) else None
+        capacities_by_config.setdefault(key[0], set()).add(capacity)
         if key in seen or len(experiments)>1:
             raise ValueError("Compare one experiment and use distinct config/seed pairs")
         seen.add(key)
@@ -432,11 +438,11 @@ def report(folders, output, *, window=None, tail=1000, trend=2000, plots=True, b
         write(v, "evaluation_by_seed")
         write(_aggregate(v, evkeys, ["score"]), "evaluation_summary")
     if plots:
-        _plots(dest, c, s, v, window, tail, joint)
+        _plots(dest, c, s, v, window, tail, joint, capacities_by_config, plot_bin_size)
     return s, v
 
 
-def _plots(dest, c, s, v, window, tail, joint):
+def _plots(dest, c, s, v, window, tail, joint, capacities_by_config, plot_bin_size):
     from matplotlib.figure import Figure
     import re
     def fig_ax():
@@ -446,7 +452,31 @@ def _plots(dest, c, s, v, window, tail, joint):
         ax.grid(axis="y", alpha=.19)
         return fig, ax
 
-    def save(fig, ax, name, title, x, y, legend=True, legend_title=None):
+    all_capacities = set().union(*capacities_by_config.values())
+    training_x = "Training episode"
+    if plot_bin_size > 1:
+        training_x += f" (averaged in {plot_bin_size}-episode blocks)"
+
+    def average_blocks(data, keys, columns):
+        if plot_bin_size == 1:
+            return data
+        ends = ((data.episode - 1) // plot_bin_size + 1) * plot_bin_size
+        ends = ends.clip(upper=data.episode.max())
+        return data.assign(episode=ends).groupby([*keys, "episode"], as_index=False)[columns].mean()
+
+    training = average_blocks(c, ["experiment", "config", "seed", "agent"], [
+        "rolling_mean", "rolling_sd", "cumulative_mean", "cumulative_sd",
+        "revenue_auc", "action_mean", "action_sd",
+    ])
+
+    def save(fig, ax, name, title, x, y, legend=True, legend_title=None, capacities=None):
+        capacities = all_capacities if capacities is None else capacities
+        known = sorted(capacity for capacity in capacities if capacity is not None)
+        if known:
+            seats = ", ".join(str(capacity) for capacity in known)
+            title += f"\nCapacity: {seats} seats per airline"
+            if None in capacities:
+                title += " (some runs missing capacity)"
         ax.set_title(title, loc="left", pad=12, weight="bold")
         ax.set_xlabel(x)
         ax.set_ylabel(y)
@@ -471,7 +501,7 @@ def _plots(dest, c, s, v, window, tail, joint):
                 ax.fill_between(g.index.to_numpy(), (g["mean"]-g["std"]).to_numpy(),
                                 (g["mean"]+g["std"]).to_numpy(), alpha=.13, color=line.get_color())
 
-    def learning_curves(data, name, label, group_by):
+    def learning_curves(data, name, label, group_by, capacities=None):
         for col, title, spread in (
             ("rolling_mean", f"{window}-episode rolling mean revenue", None),
             ("rolling_sd", f"{window}-episode rolling revenue SD", ("rolling_sd", "std")),
@@ -482,13 +512,15 @@ def _plots(dest, c, s, v, window, tail, joint):
             fig, ax = fig_ax()
             lines(ax, data, col, group_by, spread)
             legend_title = "Shading shows ±1 episode SD" if col == "cumulative_mean" and ax.collections else None
-            save(fig, ax, name+"_"+col, label+"  •  "+title, "Training episode", "Revenue ($)",
-                 legend_title=legend_title)
+            save(fig, ax, name+"_"+col, label+"  •  "+title, training_x, "Revenue ($)",
+                 legend_title=legend_title, capacities=capacities)
 
     if not joint.empty:
         fig, ax = fig_ax()
         defined = joint.collusion_index.notna().any()
-        for (config, seed, capacity), data in joint.groupby(["config", "seed", "capacity"]):
+        run_keys = ["config", "seed", "capacity"]
+        joint_plot = average_blocks(joint, run_keys, ["collusion_index"])
+        for (config, seed, capacity), data in joint_plot.groupby(run_keys):
             label = f"{config} (seed {seed}, {capacity} seats)"
             if data.collusion_index.notna().any():
                 ax.plot(data.episode, data.collusion_index, lw=1.2, label=label,
@@ -504,29 +536,32 @@ def _plots(dest, c, s, v, window, tail, joint):
             ax.text(0.5, 0.5, "Index undefined because competitive and joint-profit benchmarks coincide",
                     transform=ax.transAxes, ha="center", va="center")
         save(fig, ax, "collusion_index", f"{joint.experiment.iat[0]}  /  Constant-fare collusion index",
-             "Training episode", "Collusion index (episode totals)", legend=defined)
+             training_x, "Collusion index (episode totals)", legend=defined,
+             capacities=set(joint.capacity))
 
-    agents = c[c.agent != "mean"]
+    agents = training[training.agent != "mean"]
     for i, (config, data) in enumerate(agents.groupby("config"), start=1):
         name = f"agents_{i}_" + re.sub(r"[^a-zA-Z0-9_-]", "_", config)[:80]
         label = f"{data.experiment.iloc[0]}  /  {config}"
+        capacities = capacities_by_config[config]
         if data.agent.nunique() > 1:
-            learning_curves(data, name, label, "agent")
+            learning_curves(data, name, label, "agent", capacities)
         fig, ax = fig_ax()
         lines(ax, data, "revenue_auc", "agent")
         save(fig, ax, name+"_revenue_auc", label+"  •  Cumulative revenue AUC",
-             "Training episode", "Revenue AUC ($ × episodes)")
+             training_x, "Revenue AUC ($ × episodes)", capacities=capacities)
         if data["action_mean"].notna().any():
             fig, ax = fig_ax()
             lines(ax, data, "action_mean", "agent", spread=("action_sd", "mean"))
             save(fig, ax, name+"_action_mean", label+"  •  Mean pricing action per episode",
-                 "Training episode", "Fare action index",
-                 legend_title="Shading shows ±1 SD across active days" if ax.collections else None)
+                 training_x, "Fare action index",
+                 legend_title="Shading shows ±1 SD across active days" if ax.collections else None,
+                 capacities=capacities)
 
     for i,(agent, data) in enumerate(c.groupby("agent")):
         name = f"{i+1}_" + re.sub(r"[^a-zA-Z0-9_-]","_",agent)
         label = f"{data.experiment.iloc[0]}  /  {agent}"
-        learning_curves(data, name, label, "config")
+        learning_curves(training[training.agent == agent], name, label, "config")
         fig, ax = fig_ax()
         late = data.groupby(["config","seed"]).tail(tail)
         pairs = list(late.groupby("config"))
