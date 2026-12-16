@@ -56,11 +56,23 @@ class ActorCritic(nn.Module):
     def get_value(self, obs):
         return self.critic(obs).squeeze(-1)
 
-    def get_action_and_value(self, obs, action=None):
+    def get_action_and_value(self, obs, action=None, generator=None):
+        """`generator`: an optional torch.Generator for sampling. In self-play,
+        both agents' action sampling otherwise draws from the SAME ambient
+        default generator in a fixed per-step call order (agent A always
+        before agent B) for the entire run -- confirmed by controlled testing
+        to produce a persistent,
+        seed-independent revenue advantage for whichever agent is sampled
+        first, unrelated to network initialization order or environment
+        symmetry. Passing each agent its own generator removes this.
+        """
         logits = self.actor(obs)
         dist = Categorical(logits=logits)
         if action is None:
-            action = dist.sample()
+            if generator is not None:
+                action = torch.multinomial(dist.probs, 1, generator=generator).squeeze(-1)
+            else:
+                action = dist.sample()
         return action, dist.log_prob(action), dist.entropy(), self.critic(obs).squeeze(-1)
 
 
@@ -74,9 +86,7 @@ def greedy_action(agent, obs, device=torch.device("cpu")):
 def load_ppo_checkpoint(checkpoint, device=torch.device("cpu")):
     """Build an ActorCritic from a checkpoint dict (as saved by ppo_fixed.py /
     ppo_selfplay.py: {"kind": "ppo", "state_dict": ..., "args": ...}) and
-    return a greedy policy callable, obs -> action index in [0, 14]. This is
-    the one place PPO-specific checkpoint loading lives, so
-    experiments/policy.py's dispatch-by-kind logic can stay generic.
+    return a greedy policy callable, obs -> action index in [0, 14].
     """
     agent = ActorCritic().to(device)
     agent.load_state_dict(checkpoint["state_dict"])
@@ -121,7 +131,8 @@ def compute_gae(rewards, values, dones, next_value, gamma=1.0, gae_lambda=0.95):
     return advantages, returns
 
 
-def ppo_update(agent, optimizer, obs, actions, logprobs, values, advantages, returns, ent_coef, args, device):
+def ppo_update(agent, optimizer, obs, actions, logprobs, values, advantages, returns, ent_coef, args, device,
+               rng=None):
     """One PPO update (several epochs of clipped-surrogate minibatch SGD) over a
     single agent's already-flattened, already-valid-masked rollout.
 
@@ -131,6 +142,12 @@ def ppo_update(agent, optimizer, obs, actions, logprobs, values, advantages, ret
     every update. `args` otherwise only needs clip_coef, vf_coef,
     max_grad_norm, update_epochs and num_minibatches -- both training
     scripts' argparse CLIs define all five with the same names and meaning.
+
+    `rng`: an optional np.random.Generator for minibatch shuffling. In
+    self-play, both agents' updates otherwise shuffle via the SAME ambient
+    global numpy RNG, agent A's update always running (and consuming from
+    that shared state) before agent B's -- part of the same shared-RNG bug as
+    `ActorCritic.get_action_and_value`'s `generator` parameter; see there.
 
     Returns the mean loss over every minibatch in this update (not just the
     last one), which is what's worth logging: any single minibatch's loss
@@ -156,7 +173,7 @@ def ppo_update(agent, optimizer, obs, actions, logprobs, values, advantages, ret
     loss_sum, loss_count = 0.0, 0
 
     for _epoch in range(args.update_epochs):
-        np.random.shuffle(idxs)
+        (rng.shuffle if rng is not None else np.random.shuffle)(idxs)
         for start in range(0, n, minibatch_size):
             mb = idxs[start:start + minibatch_size]
             _, newlogprob, entropy, newvalue = agent.get_action_and_value(obs_t[mb], actions_t[mb])
