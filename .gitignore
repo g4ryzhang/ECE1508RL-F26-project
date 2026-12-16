@@ -219,10 +219,6 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# PPO checkpoints (trained model weights, not source) -- deterministic and
-# reproducible from a documented seed, so not worth tracking as binaries
-airline_rl_env/ppo/checkpoints/
-
 # Personal reference/scratch material, not part of the project source
 /temp/
 
@@ -232,3 +228,6 @@ airline_rl_env/ppo/checkpoints/
 /tmp/
 
 checkpoints-dqn
+
+# macOS Finder metadata
+.DS_Store

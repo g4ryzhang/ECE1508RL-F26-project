@@ -58,9 +58,10 @@ def parse_args():
     p.add_argument("--eval-seeds", type=int, default=50)
     add_logging_args(p)
     p.add_argument("--log-every", type=int, default=10)
-    p.add_argument("--capacity", type=int, default=100,
+    p.add_argument("--capacity", type=int, default=200,
                     help="per-airline inventory for the whole episode (Market.capacity); "
-                         "for a hyperparameter sweep over inventory size")
+                         "project default as of the collusion-index fix (capacity=100 is a "
+                         "degenerate Nash==monopoly regime for E1, see logger/collusion.py)")
     p.add_argument("--horizon", type=int, default=30,
                     help="episode length in days; overrides AirlineEnv.horizon on the "
                          "constructed instances (airline_env.py itself is unchanged) -- "
