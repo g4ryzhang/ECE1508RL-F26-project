@@ -58,6 +58,17 @@ The multinomial logit model assigns weight exp((v - fare) / scale) to each avail
 
 The arrival rate, homogeneous parameters, and fixed baseline are adjustable starting assumptions. The leisure and business settings come from the earlier proposal. The homogeneous pair uses their arithmetic midpoints. These are synthetic parameters. Check load factors and revenue across a range of fixed fares before freezing them for training.
 
+Longer episodes keep the default demand at 300 market-wide arrivals per 30 days (exact in E1, in expectation in E2–E4). The E3/E4 leisure-share schedule repeats every 30 days. Both self-play trainers and the inference runner accept the following configurations for a horizon comparison:
+
+| `--horizon` | Potential arrivals over the full episode | `--capacity` per airline at the same starting seats-to-demand ratio |
+|---:|---:|---:|
+| 30 | 300 | 200 |
+| 60 | 600 | 400 |
+| 90 | 900 | 600 |
+| 180 | 1,800 | 1,200 |
+
+The capacity column scales from the 30-day, 200-seat baseline. Capacity is each airline's starting inventory for the entire episode. Seats do not refill between months, and the episode can end early if both airlines sell out.
+
 ```python
 from airline_env import AirlineEnv, FixedOpponentEnv, Market
 

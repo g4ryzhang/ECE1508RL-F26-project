@@ -8,10 +8,14 @@ from gymnasium import spaces
 import numpy as np
 
 
+DAYS_PER_MONTH = 30
+DEFAULT_MONTHLY_ARRIVALS = 300
+
+
 @dataclass(frozen=True)
 class Market:
-    capacity: int = 100  # per airline
-    arrivals: float = 10.0  # mean customers per day
+    capacity: int = 100  # per airline (200 300 400)
+    arrivals: float = DEFAULT_MONTHLY_ARRIVALS / DAYS_PER_MONTH  # market-wide daily rate
     # (reservation-value parameter, logit scale), both in dollars
     homogeneous: tuple[float, float] = (265., 55.)
     leisure: tuple[float, float] = (180., 40.)
@@ -33,12 +37,16 @@ class Market:
 class AirlineEnv:
     """Joint API. All pairs are ordered (A, B). Only feed obs[i] to policy i."""
 
-    horizon = 30
+    horizon = DAYS_PER_MONTH
     fares = tuple(range(100, 451, 25))
 
-    def __init__(self, experiment="E3", market=Market()):
+    def __init__(self, experiment="E3", market=Market(), *, horizon=None):
         if experiment not in ("E1", "E2", "E3", "E4"):
             raise ValueError("Expected E1, E2, E3 or E4")
+        if horizon is not None:
+            if isinstance(horizon, bool) or not isinstance(horizon, Integral) or horizon < 1:
+                raise ValueError("horizon must be a positive integer")
+            self.horizon = horizon
         self.experiment = experiment
         self.market = market
         self.action_space = spaces.Tuple(tuple(spaces.Discrete(len(self.fares)) for _ in range(2)))
@@ -97,7 +105,8 @@ class AirlineEnv:
         if self.experiment == "E2":
             v, scale = m.homogeneous
         else:
-            leisure = self._rng.random(n) < m.leisure_shares[self.day // 10]
+            phase = (self.day % DAYS_PER_MONTH) // 10
+            leisure = self._rng.random(n) < m.leisure_shares[phase]
             leisure_count = int(leisure.sum())
             v, scale = np.where(leisure[:, None], m.leisure, m.business).T
             v, scale = v[:, None], scale[:, None]

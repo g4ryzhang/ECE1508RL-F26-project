@@ -95,6 +95,26 @@ class GameTests(unittest.TestCase):
             i = g.step(0, 1)[-1]
             self.assertEqual(i['leisure_arrivals'], 0 if 10 <= d < 20 else i['arrivals'])
 
+    def test_long_horizon_monthly_demand(self):
+        for horizon in (90, 180):
+            for experiment in ('E1', 'E2', 'E3'):
+                with self.subTest(horizon=horizon, experiment=experiment):
+                    market = Market(capacity=2_000, leisure_shares=(1, 0, 1))
+                    env = AirlineEnv(experiment, market, horizon=horizon)
+                    env.reset(seed=99)
+                    arrivals = []
+                    for day in range(horizon):
+                        _, _, done, truncated, info = env.step(14, 14)
+                        self.assertEqual(done, day + 1 == horizon)
+                        self.assertFalse(truncated)
+                        arrivals.append(info['arrivals'])
+                        if experiment == 'E3':
+                            expected_leisure = 0 if 10 <= day % 30 < 20 else info['arrivals']
+                            self.assertEqual(info['leisure_arrivals'], expected_leisure)
+                    if experiment == 'E1':
+                        self.assertEqual([sum(arrivals[i:i + 30]) for i in range(0, horizon, 30)],
+                                         [300] * (horizon // 30))
+
     def test_matched_evaluation(self):
         def run(e, a):
             g = AirlineEnv(e, Market(capacity=500))

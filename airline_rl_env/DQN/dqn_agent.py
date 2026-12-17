@@ -28,14 +28,19 @@ class QNetwork(nn.Module):
     https://arxiv.org/pdf/2410.18871
     """
 
-    def __init__(self, state_dim, n_actions, hidden=64):
-        """Builds two hidden layers of ``hidden`` units with ReLU activations."""
+    def __init__(self, state_dim, n_actions, hidden_sizes=(32, 32)):
+        """Build a ReLU MLP with configurable hidden-layer widths."""
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(state_dim, hidden), nn.ReLU(),
-            nn.Linear(hidden, hidden), nn.ReLU(),
-            nn.Linear(hidden, n_actions),
-        )
+        hidden_sizes = tuple(int(size) for size in hidden_sizes)
+        if not hidden_sizes or any(size <= 0 for size in hidden_sizes):
+            raise ValueError("hidden_sizes must contain positive integers")
+        layers = []
+        input_size = state_dim
+        for output_size in hidden_sizes:
+            layers.extend((nn.Linear(input_size, output_size), nn.ReLU()))
+            input_size = output_size
+        layers.append(nn.Linear(input_size, n_actions))
+        self.net = nn.Sequential(*layers)
 
     def forward(self, state):
         """Returns the Q-values for a state or a batch of states."""
@@ -71,7 +76,8 @@ class ReplayBuffer:
 class DQNAgent:
     """One airline's learner: chooses prices, remembers outcomes and improves."""
 
-    def __init__(self, env, total_episodes=50_000, gamma=1.0, lr=1e-3, seed=None):
+    def __init__(self, env, total_episodes=50_000, gamma=1.0, lr=1e-3, seed=None,
+                 hidden_sizes=(32, 32), batch_size=64, gradient_clip=25.0):
         """Creates an agent using settings read from AirlineEnv or FixedOpponentEnv."""
         game = getattr(env, "game", env)
         observation_space = game.observation_space
@@ -94,16 +100,24 @@ class DQNAgent:
             raise ValueError("environment action count does not match its fare grid")
         self.total_episodes = total_episodes
         self.gamma = gamma
+        self.hidden_sizes = tuple(int(size) for size in hidden_sizes)
+        self.batch_size = int(batch_size)
+        self.gradient_clip = float(gradient_clip)
+        if self.batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        if not np.isfinite(self.gradient_clip) or self.gradient_clip <= 0:
+            raise ValueError("gradient_clip must be positive and finite")
         self.capacity = game.market.capacity
         self.horizon = game.horizon
         self.rng = np.random.default_rng(seed)
         if seed is not None:
             torch.manual_seed(seed)
-        self.q = QNetwork(self.state_dim, action_space.n)
-        self.target = QNetwork(self.state_dim, action_space.n)
+        self.q = QNetwork(self.state_dim, action_space.n, self.hidden_sizes)
+        self.target = QNetwork(self.state_dim, action_space.n, self.hidden_sizes)
         self.sync_target()
         self.opt = torch.optim.Adam(self.q.parameters(), lr=lr, eps=1e-3)
         self.buffer = ReplayBuffer(self.state_dim, seed=seed)
+        self.diagnostics = []
 
     def make_state(self, day, my_seats, rival_seats, my_last_price, rival_last_price):
         """Builds the same normalized observation returned by AirlineEnv."""
@@ -132,8 +146,9 @@ class DQNAgent:
         scaled_reward = reward / (max(self.prices) * self.capacity)
         self.buffer.add(state, action, scaled_reward, next_state, done)
 
-    def learn(self, batch_size=64):
+    def learn(self, batch_size=None):
         """One gradient step towards r + gamma * max Q_target(next state)."""
+        batch_size = self.batch_size if batch_size is None else batch_size
         if self.buffer.n < batch_size:
             return None
         s, a, r, s2, done = self.buffer.sample(batch_size)
@@ -141,11 +156,20 @@ class DQNAgent:
         with torch.no_grad():
             # done is used to zero out the target for terminal states, so the network doesn't try to predict beyond the end of the episode.
             target = r + self.gamma * (1 - done) * self.target(s2).max(1).values
+        if not torch.isfinite(predicted).all() or not torch.isfinite(target).all():
+            raise FloatingPointError("DQN produced non-finite Q-values or targets")
         loss = nn.functional.mse_loss(predicted, target)
+        if not torch.isfinite(loss):
+            raise FloatingPointError("DQN produced a non-finite loss")
         self.opt.zero_grad()
         loss.backward()
-        nn.utils.clip_grad_norm_(self.q.parameters(), 25.0)
+        gradient_norm = nn.utils.clip_grad_norm_(self.q.parameters(), self.gradient_clip)
+        if not torch.isfinite(gradient_norm):
+            raise FloatingPointError("DQN produced a non-finite gradient norm")
         self.opt.step()
+        self.diagnostics.append((loss.item(), float(gradient_norm),
+                                 float(predicted.detach().abs().max()),
+                                 float(target.detach().abs().max())))
         return loss.item()
 
     def sync_target(self):
@@ -169,6 +193,8 @@ class DQNAgent:
             "q": self.q.state_dict(), "target": self.target.state_dict(),
             "optimizer": self.opt.state_dict(), "episode": episode,
             "prices": self.prices, "state_dim": self.state_dim,
+            "hidden_sizes": self.hidden_sizes, "batch_size": self.batch_size,
+            "gradient_clip": self.gradient_clip, "capacity": self.capacity,
         }, path)
 
     def load(self, path, load_optimizer=False):
@@ -176,6 +202,10 @@ class DQNAgent:
         checkpoint = torch.load(path, map_location="cpu", weights_only=False)
         if checkpoint["prices"] != self.prices or checkpoint["state_dim"] != self.state_dim:
             raise ValueError("checkpoint does not match this environment")
+        if tuple(checkpoint.get("hidden_sizes", (64, 64))) != self.hidden_sizes:
+            raise ValueError("checkpoint network architecture does not match this agent")
+        if checkpoint.get("capacity", self.capacity) != self.capacity:
+            raise ValueError("checkpoint capacity does not match this environment")
         self.q.load_state_dict(checkpoint["q"])
         self.target.load_state_dict(checkpoint["target"])
         if load_optimizer:
