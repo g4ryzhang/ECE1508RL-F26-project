@@ -352,11 +352,15 @@ def _collusion_curve(meta, rows, benchmarks, benchmark_episodes):
 
 
 def report(folders, output, *, window=None, tail=1000, trend=2000, plots=True, benchmark_episodes=100,
-           plot_bin_size=1):
+           plot_bin_size=1, plot_progress_points=None):
     """Compare one experiment at a time. Writes CSVs and optional PNGs to a new folder."""
     import pandas as pd
     benchmark_episodes = _int(benchmark_episodes, 1)
     plot_bin_size = _int(plot_bin_size, 1)
+    if plot_progress_points is not None:
+        plot_progress_points = _int(plot_progress_points, 1)
+        if plot_bin_size != 1:
+            raise ValueError("Choose either plot_bin_size or plot_progress_points")
     if window is None:
         folders = list(folders)
         # Read at most 200 records per run to choose one comparable window for all curves.
@@ -438,11 +442,13 @@ def report(folders, output, *, window=None, tail=1000, trend=2000, plots=True, b
         write(v, "evaluation_by_seed")
         write(_aggregate(v, evkeys, ["score"]), "evaluation_summary")
     if plots:
-        _plots(dest, c, s, v, window, tail, joint, capacities_by_config, plot_bin_size)
+        _plots(dest, c, s, v, window, tail, joint, capacities_by_config,
+               plot_bin_size, plot_progress_points)
     return s, v
 
 
-def _plots(dest, c, s, v, window, tail, joint, capacities_by_config, plot_bin_size):
+def _plots(dest, c, s, v, window, tail, joint, capacities_by_config, plot_bin_size,
+           plot_progress_points):
     from matplotlib.figure import Figure
     import re
     def fig_ax():
@@ -454,14 +460,20 @@ def _plots(dest, c, s, v, window, tail, joint, capacities_by_config, plot_bin_si
 
     all_capacities = set().union(*capacities_by_config.values())
     training_x = "Training episode"
-    if plot_bin_size > 1:
+    if plot_progress_points is not None:
+        training_x = f"Training progress (1–{plot_progress_points:,})"
+    elif plot_bin_size > 1:
         training_x += f" (averaged in {plot_bin_size}-episode blocks)"
 
     def average_blocks(data, keys, columns):
-        if plot_bin_size == 1:
+        if plot_progress_points is not None:
+            totals = data.groupby(["experiment", "config", "seed"]).episode.transform("max")
+            ends = ((data.episode * plot_progress_points - 1) // totals) + 1
+        elif plot_bin_size > 1:
+            ends = ((data.episode - 1) // plot_bin_size + 1) * plot_bin_size
+            ends = ends.clip(upper=data.episode.max())
+        else:
             return data
-        ends = ((data.episode - 1) // plot_bin_size + 1) * plot_bin_size
-        ends = ends.clip(upper=data.episode.max())
         return data.assign(episode=ends).groupby([*keys, "episode"], as_index=False)[columns].mean()
 
     training = average_blocks(c, ["experiment", "config", "seed", "agent"], [
@@ -531,7 +543,7 @@ def _plots(dest, c, s, v, window, tail, joint, capacities_by_config, plot_bin_si
             ax.axhline(0, color="0.35", linestyle=":", label="Competitive (0)")
             ax.axhline(1, color="0.35", linestyle="--", label="Joint-profit maximum (1)")
         else:
-            ax.set_xlim(0.5, joint.episode.max() + 0.5)
+            ax.set_xlim(0.5, joint_plot.episode.max() + 0.5)
             ax.set_yticks([])
             ax.text(0.5, 0.5, "Index undefined because competitive and joint-profit benchmarks coincide",
                     transform=ax.transAxes, ha="center", va="center")
