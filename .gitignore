@@ -227,6 +227,9 @@ __marimo__/
 /sites/
 /tmp/
 
+# Local walkthrough generator
+/airline_rl_env/DQN/export_walkthrough_data.py
+
 checkpoints-dqn
 
 # macOS Finder metadata
