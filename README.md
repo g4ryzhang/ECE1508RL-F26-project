@@ -36,7 +36,7 @@ regenerated live.
 
 | Path | What's there |
 |---|---|
-| `airline_rl_env/airline_env.py` | The environment itself (`AirlineEnv`, `Market`, `FixedOpponentEnv`) — see [`airline_rl_env/README.md`](airline_rl_env/README.md) for the full API, observation/action spec, and experiment definitions (E1–E4) |
+| `airline_rl_env/airline_env.py` | The environment itself (`AirlineEnv`, `Market`, `FixedOpponentEnv`) — see [`airline_rl_env/README.md`](airline_rl_env/README.md) for the full API, observation/action spec, and experiment definitions (E1–E3) |
 | `airline_rl_env/ppo/` | PPO training (vs. a fixed opponent, and self-play) — see [`airline_rl_env/ppo/README.md`](airline_rl_env/ppo/README.md) |
 | `airline_rl_env/DQN/` | DQN training (`train_dqn.py`, `dqn_agent.py`) — run `python -m airline_rl_env.DQN.train_dqn --experiment E3` |
 | `airline_rl_env/collusion_analysis/` | The analysis pipeline `demo.ipynb` drives — Nash/monopoly benchmarks, baselines, evaluation, cross-play, figures — see [`airline_rl_env/collusion_analysis/README.md`](airline_rl_env/collusion_analysis/README.md) for the full pipeline table and how to regenerate any individual figure |

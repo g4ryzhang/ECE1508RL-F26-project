@@ -137,7 +137,7 @@ validate_airlines(logger, lambda: AirlineEnv("E3"), frozen_a, frozen_b,
                   range(100_000,100_050))
 ```
 
-This runs the joint pair and each learned agent against $250 in its original airline position. For A_vs_fixed read A. For fixed_vs_B read B. The other position is the baseline. Use the same market parameters as training. For E1 with deterministic policies only one evaluation episode per policy pair is needed. For E2–E4 start with 50–100 validation seeds per checkpoint. Reuse validation seeds across configurations and reserve disjoint test seeds. When sampling actions use a new policy instance or local generator seeded per episode.
+This runs the joint pair and each learned agent against $250 in its original airline position. For A_vs_fixed read A. For fixed_vs_B read B. The other position is the baseline. Use the same market parameters as training. For E1 with deterministic policies only one evaluation episode per policy pair is needed. For E2–E3 start with 50–100 validation seeds per checkpoint. Reuse validation seeds across configurations and reserve disjoint test seeds. When sampling actions use a new policy instance or local generator seeded per episode.
 
 ```python
 # Alternative generic API. The outer factory is called once per evaluation seed.

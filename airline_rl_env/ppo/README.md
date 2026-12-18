@@ -36,11 +36,11 @@ python ppo_selfplay.py --experiment E3
 
 Both print periodic progress (mean episode revenue, loss, entropy coefficient, steps/sec), run a held-out greedy-policy evaluation at the end, and save checkpoint(s) to `checkpoints/`.
 
-Common flags (same names on both scripts) — **defaults match the reference paper's PPO specification** (`../../temp/Note.md` section 5) as the shared baseline across E1-E4, so comparing experiments isn't confounded by also comparing different training setups. See "Why these defaults" below before changing any of them:
+Common flags (same names on both scripts) — **defaults match the reference paper's PPO specification** (`../../temp/Note.md` section 5) as the shared baseline across E1-E3, so comparing experiments isn't confounded by also comparing different training setups. See "Why these defaults" below before changing any of them:
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--experiment` | `E3` | `E1`/`E2`/`E3`/`E4`, per `airline_env.py` |
+| `--experiment` | `E3` | `E1`/`E2`/`E3`, per `airline_env.py` |
 | `--total-timesteps` | `30000` | 1,000 episodes × our 30-day horizon — matches the paper's *update count* (it updates once per episode), since our horizon is longer than theirs (20 periods) |
 | `--num-envs` | `1` | single environment — the paper found parallel envs push PPO toward competition and suppress the dynamics being studied |
 | `--num-steps` | `30` | rollout length per env per update (one episode) |
