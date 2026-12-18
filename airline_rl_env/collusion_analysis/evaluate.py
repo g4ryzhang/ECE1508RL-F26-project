@@ -37,7 +37,12 @@ def load_greedy_policy(checkpoint_path):
     if ckpt.get("kind") == "ppo":
         return load_ppo_checkpoint(ckpt), "ppo"
     if "q" in ckpt:
-        net = QNetwork(ckpt["state_dim"], len(ckpt["prices"]))
+        # hidden_sizes pinned to (64, 64): every DQN checkpoint this pipeline evaluates was
+        # trained under that uniform width. Checkpoints don't record their own architecture,
+        # so QNetwork's *current* default would otherwise be used instead -- which has since
+        # diverged per-experiment (see DQN/train_dqn.py's EXPERIMENT_DQN_DEFAULTS, added after
+        # these checkpoints were trained) and no longer matches what's actually saved here.
+        net = QNetwork(ckpt["state_dim"], len(ckpt["prices"]), hidden_sizes=(64, 64))
         net.load_state_dict(ckpt["q"])
         net.eval()
         return (lambda obs: int(net(torch.as_tensor(obs, dtype=torch.float32)).argmax().item())), "dqn"
